@@ -111,6 +111,56 @@ void *memset(void *dst, int c, size_t n)
     return dst;
 }
 
+/*
+ * memcmp AND memmove ARE LOCAL, NOT ROUTED THROUGH THE TABLE, and that is a
+ * deliberate choice rather than an omission.
+ *
+ * The host table has four reserved slots, but the struct's layout is an ABI two
+ * blobs and the firmware all have to agree on, and neither of these is worth
+ * spending that on: both are a dozen lines of byte-at-a-time code, and a module
+ * that pays for them in its own .text costs nothing at run time that matters.
+ * They arrived with minimp3 (the MP3 decoder scans for a frame sync with memcmp
+ * and slides its bit reservoir with memmove); the FLAC decoder never needed
+ * them.
+ *
+ * memmove is written to handle overlap in both directions, because the only
+ * caller is the bit-reservoir slide, where the destination is below the source
+ * and the ranges overlap by up to 511 bytes.
+ */
+int memcmp(const void *a, const void *b, size_t n)
+{
+    const unsigned char *x = (const unsigned char *)a;
+    const unsigned char *y = (const unsigned char *)b;
+
+    for (size_t i = 0; i < n; i++)
+    {
+        if (x[i] != y[i])
+            return (int)x[i] - (int)y[i];
+    }
+    return 0;
+}
+
+void *memmove(void *dst, const void *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+
+    if (d == s || n == 0)
+        return dst;
+
+    if (d < s)
+    {
+        for (size_t i = 0; i < n; i++)
+            d[i] = s[i];
+    }
+    else
+    {
+        for (size_t i = n; i > 0; i--)
+            d[i - 1] = s[i - 1];
+    }
+    return dst;
+}
+
 /* ------------------------------------------------------------ bare libc bits */
 
 /* lpc.cpp calls abs() while reconstructing the residual. It is one instruction

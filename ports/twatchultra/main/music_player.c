@@ -47,9 +47,17 @@ __attribute__((unused)) static const char *TAG = "music";
  * module is handed this many samples at a time. Generous so an 8192-block
  * stream still fits. */
 #define MODFLAC_OUT_FRAMES  8192
-/* The decoder object lives in here. It is a few hundred bytes; the buffers it
- * allocates for its own work come through the host table and go to PSRAM. */
-#define MODFLAC_STATE_BYTES 4096
+/*
+ * The decoder object lives in here: a 40-byte handle the firmware reads, then
+ * either micro-flac's FLACDecoder or minimp3's mp3dec_t placed after it.
+ *
+ * 8192 because mp3dec_t is 6,668 bytes -- measured with this toolchain's struct
+ * rules, with minimp3's large tables left `static const` so they stay in the
+ * module's flash. FLAC needs a few hundred. Anything smaller would have the
+ * module refuse the block (it checks state_size) or, worse, the caller hand it
+ * less than it places.
+ */
+#define MODFLAC_STATE_BYTES 8192
 
 /*
  * THE MODULE'S HANDLE, AS WORD OFFSETS.
@@ -69,7 +77,22 @@ __attribute__((unused)) static const char *TAG = "music";
 #define MODH_WORD_CONSUMED 6
 #define MODH_WORD_CALLS   7
 #define MODFLAC_WRITE_MS    1000
-#define MODFLAC_STACK       8192
+/*
+ * THE PLAY TASK'S STACK IS SIZED BY THE BIGGEST DECODER, NOT BY THE FIRST ONE.
+ *
+ * 8,192 was enough for micro-flac and is not enough for minimp3:
+ * `mp3dec_decode_frame()` has a 16,592-byte frame on this toolchain (measured
+ * with -fstack-usage on the module object), because its synthesis and IMDCT
+ * scratch live on the stack. Against an 8 KB stack that is a guaranteed
+ * overflow -- and the symptom is not an error message, it is the watch
+ * rebooting the moment an MP3 is started.
+ *
+ * 24,576 leaves 16,592 for the decoder and about 8 KB above it, which is more
+ * than the 4,096 this project requires of a task running arbitrary code
+ * (entry 41's rule). The stack lives in PSRAM, so the cost is PSRAM and not the
+ * internal pool that is scarce here.
+ */
+#define MODFLAC_STACK       24576
 #define MODFLAC_PRIO        3
 
 static char s_path[MUSIC_PATH_MAX];
@@ -111,46 +134,24 @@ static char s_msg[160];   /* long enough for the loader's mismatch explanation *
 
 static void set_msg(const char *m) { snprintf(s_msg, sizeof(s_msg), "%s", m); }
 
-/* A diagnostic file, for the same reason modtest has one: the display mirror
- * cannot be trusted for a multi-field answer, and this task's status line is cut
- * at 40 columns. */
-static void dump_state(const void *state, size_t size)
-{
-    /*
-     * ON THE SD CARD, NOT ON LITTLEFS, and that is not a preference.
-     *
-     * littlefs lives in the SPI flash partition, so opening a file there calls
-     * esp_flash_read(), which DISABLES THE FLASH CACHE -- and this task's stack
-     * is in PSRAM, which is reached through that cache. The coredump:
-     *
-     *   assert failed: esp_task_stack_is_sane_cache_disabled()
-     *     esp_flash_read(address=0x620F40) <- littlefs <- fopen
-     *
-     * So every task in this port that runs on a PSRAM stack must also stay off
-     * /fs. /sd is the SD card over its own bus and is fine -- `music` reads
-     * audio from there on a PSRAM stack all day.
-     */
-    FILE *f = fopen("/sd/modflac.txt", "w");
-
-    if (!f)
-        return;
-    fprintf(f, "frames=%lu\ncalls=%lu\nverdict=%ld\nmsg=%s\n",
-            (unsigned long)s_frames, (unsigned long)s_calls, (long)s_verdict, s_msg);
-
-    /* The module's handle, at the offsets flacmod.cpp writes it. */
-    if (state && size >= 8 * sizeof(uint32_t))
-    {
-        const uint32_t *w = (const uint32_t *)state;
-
-        fprintf(f, "handle_magic=%08lx ready=%lu\n",
-                (unsigned long)w[MODH_WORD_MAGIC], (unsigned long)w[MODH_WORD_READY]);
-        fprintf(f, "rate=%ld ch=%ld bits=%ld last=%ld consumed=%lu n=%lu\n",
-                (long)(int32_t)w[MODH_WORD_RATE], (long)(int32_t)w[MODH_WORD_CH],
-                (long)(int32_t)w[MODH_WORD_BITS], (long)(int32_t)w[MODH_WORD_LAST],
-                (unsigned long)w[MODH_WORD_CONSUMED], (unsigned long)w[MODH_WORD_CALLS]);
-    }
-    fclose(f);
-}
+/*
+ * THERE IS NO PER-TRACK DIAGNOSTIC FILE ANY MORE, AND ITS REMOVAL IS MEASURABLE.
+ *
+ * Until this cycle every track ended by writing /sd/modflac.txt: the frame and
+ * call counters, the verdict, and the decoder handle's first words. It existed
+ * because the display mirror could not be trusted to carry a multi-field answer
+ * -- and since entry 52 the bare `music` command reports exactly those fields,
+ * from the live handle, on demand. So the file is redundant.
+ *
+ * It is also not free. It is a card write at the end of EVERY track: a FATFS
+ * open, write and close on a wearer's music player, and FATFS takes DMA-capable
+ * internal buffers when a file is open. Removing it is why this cycle could
+ * measure the internal low-water without that transient in the way.
+ *
+ * If a post-mortem of a failed track is ever needed again, `music` with no
+ * argument is the instrument: it prints the same fields for the track that just
+ * ended, because the handle's words are copied out before the block is freed.
+ */
 
 static void play_task(void *arg)
 {
@@ -184,9 +185,9 @@ static void play_task(void *arg)
 
     const modload_header_t *h = modload_header();
 
-    if (!h || strcmp(h->name, "flac") != 0)
+    if (!h || strcmp(h->name, "audio") != 0)
     {
-        set_msg("no flac module in the partition");
+        set_msg("no audio module in the partition");
         s_state = 3;
         goto done;
     }
@@ -374,7 +375,6 @@ static void play_task(void *arg)
         s_h_consumed = w[MODH_WORD_CONSUMED];
         s_h_calls = w[MODH_WORD_CALLS];
     }
-    dump_state(state, MODFLAC_STATE_BYTES);
 
 cleanup:
     s_state_live = NULL;
@@ -589,18 +589,29 @@ static int s_other;          /* regular files skipped: not a format this build p
 static bool s_truncated;
 static char s_dir[MUSIC_PATH_MAX];
 
-/* What this player can decode, case-insensitively -- the card has been written
- * from a PC and from this watch, and a .FLAC the decoder would play must be
- * listed. This is the ONE place a format is admitted, so the next cycle adds
- * MP3 here and nowhere else. */
-static bool name_is_flac(const char *name)
+/*
+ * What this player can decode, case-insensitively -- the card has been written
+ * from a PC and from this watch, so a .FLAC or .MP3 the decoder would play must
+ * be listed.
+ *
+ * THIS IS THE ONE PLACE A FORMAT IS ADMITTED, and it is the list of what the
+ * module in the `modules` partition can decode: FLAC through micro-flac and
+ * MP3 through minimp3. A format added to the module is added here and nowhere
+ * else -- the browser, the player and the shell all go through this test.
+ *
+ * WAV IS DELIBERATELY ABSENT even though the card has four of them: nothing in
+ * the module decodes it, and listing a file the player will refuse is worse than
+ * not listing it.
+ */
+static bool name_is_audio(const char *name)
 {
     const size_t n = strlen(name);
-    static const char ext[] = ".flac";
 
-    if (n <= sizeof(ext) - 1)
-        return false;
-    return strcasecmp(name + n - (sizeof(ext) - 1), ext) == 0;
+    if (n > 5 && strcasecmp(name + n - 5, ".flac") == 0)
+        return true;
+    if (n > 4 && strcasecmp(name + n - 4, ".mp3") == 0)
+        return true;
+    return false;
 }
 
 /*
@@ -713,7 +724,7 @@ int music_dir_list(const char *dir)
          * is shown at all. The type comes with the listing; see entry_is_folder. */
         const bool folder = entry_is_folder(dir, e->d_name, e->d_type);
 
-        if (!folder && !name_is_flac(e->d_name))
+        if (!folder && !name_is_audio(e->d_name))
         {
             /* Counted rather than silently dropped, so the window can explain an
              * apparently empty folder (see music_dir_other_count). */
@@ -867,10 +878,11 @@ void music_status_get(music_status_t *out)
     {
         const uint32_t *w = (const uint32_t *)s_state_live;
 
-        /* 0x464C4143 is "FLAC", the magic flacmod.cpp writes into the handle. A
-         * block that is being constructed has not got it yet, and its other
-         * words are garbage. */
-        if (w[MODH_WORD_MAGIC] == 0x464C4143U)
+        /* The handle's magic says which decoder built it, and BOTH are trusted
+         * for the rate: 0x464C4143 is "FLAC" (micro-flac) and 0x4D503320 is
+         * "MP3 " (minimp3). A block that is being constructed has neither yet,
+         * and its other words are garbage. */
+        if (w[MODH_WORD_MAGIC] == 0x464C4143U || w[MODH_WORD_MAGIC] == 0x4D503320U)
             out->rate = (uint32_t)w[MODH_WORD_RATE];
     }
     /* Frames over rate is the elapsed time, and it is the only clock the

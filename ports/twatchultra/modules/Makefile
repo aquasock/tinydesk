@@ -122,11 +122,19 @@ all: $(BIN)
 addrcheck:
 	@python3 $(MODULES)/check_addr_fresh.py $(APP_BIN) $(MODULES)/moddata.at
 
-# The FLAC decoder as a module.
+# THE AUDIO MODULE: FLAC and MP3, one blob. The target and the artifacts are
+# still called `flac` because every log entry, script and habit in this project
+# names them that way, and the flash commands in the handoff do too. The module's
+# own name inside the blob header is "audio", which is what the firmware checks.
 flac: addrcheck $(BUILD)/flac.bin
 
-$(BUILD)/flacmod.o: $(MODULES)/src/flacmod.cpp $(MODADDR_H) | $(BUILD)
+$(BUILD)/flacmod.o: $(MODULES)/src/audiomod.cpp $(MODADDR_H) | $(BUILD)
 	$(CXX) $(FLAC_CXXFLAGS) -I$(MAIN) -c $< -o $@
+
+# minimp3's implementation, in its own unit (see src/mp3_impl.c). Compiled as C,
+# not C++, and with the same freestanding rules as everything else in the blob.
+$(BUILD)/mp3_impl.o: $(MODULES)/src/mp3_impl.c $(MODULES)/src/minimp3.h $(MODADDR_H) | $(BUILD)
+	$(CC) $(FLAC_CFLAGS) -c $< -o $@
 
 $(BUILD)/flac_%.o: $(MF)/src/%.cpp $(MODADDR_H) | $(BUILD)
 	$(CXX) $(FLAC_CXXFLAGS) -c $< -o $@
@@ -145,7 +153,7 @@ $(BUILD)/lpc64.o: $(MF)/src/xtensa/lpc_64_xtensa.S | $(BUILD)
 # && make flac` updates the file, prints "gen_addr: unchanged", and silently
 # ships the blob linked for the OLD address. That is the same class of stale-
 # address failure the generated header was built to prevent, one layer down.
-$(BUILD)/flac.bin: $(BUILD)/flacmod.o $(BUILD)/modshim.o \
+$(BUILD)/flac.bin: $(BUILD)/flacmod.o $(BUILD)/modshim.o $(BUILD)/mp3_impl.o \
                    $(patsubst $(MF)/src/%.cpp,$(BUILD)/flac_%.o,$(FLAC_SRC)) \
                    $(BUILD)/lpc32.o $(BUILD)/lpc64.o $(MODULES)/link.ld \
                    $(MODULES)/moddata.at

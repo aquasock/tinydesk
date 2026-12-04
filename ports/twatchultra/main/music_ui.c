@@ -121,10 +121,11 @@ static bool at_root(void)
  *
  * A FOLDER GETS A TRAILING SLASH, which is the whole visual grammar: the row is
  * something to descend into, and the slash says so without a second column or an
- * icon. A track loses its ".flac", because on a library where every admitted
- * file carries the same extension the extension is four cells of a 34-cell row
- * spent saying nothing -- the same reasoning that removed the console prefix
- * from the cartridge rows (entry 4).
+ * icon. A track loses its audio extension -- ".flac" or ".mp3" -- because on a
+ * library where every admitted file carries one of two known extensions the
+ * extension is four or five cells of a 34-cell row spent saying nothing, and
+ * saying WHICH of the two it is says nothing a wearer acts on. It is the same
+ * reasoning that removed the console prefix from the cartridge rows (entry 4).
  *
  * The return value is a single scratch buffer. That is safe because the list
  * callbacks are consumed immediately -- widgets.c draws each row as it asks for
@@ -155,6 +156,8 @@ static const char *item_text(td_widget_t *w, int index, int *fg, void *user)
 
         if (n > 5 && strcasecmp(name + n - 5, ".flac") == 0)
             snprintf(s_row, sizeof(s_row), "%.*s", (int)(n - 5), name);
+        else if (n > 4 && strcasecmp(name + n - 4, ".mp3") == 0)
+            snprintf(s_row, sizeof(s_row), "%.*s", (int)(n - 4), name);
         else
             snprintf(s_row, sizeof(s_row), "%s", name);
 
@@ -206,7 +209,7 @@ static void show_dir(void)
      * AN EMPTY LIST NEEDS A REASON, because there are two of them and they mean
      * opposite things. A folder with nothing in it is the wearer's card; a
      * folder full of MP3s is this build's limit, and this cycle only admits
-     * FLAC. Showing than an empty list for the second case is the sort of
+     * audio this build can play. Showing an empty list for the second case is the sort of
      * silence that reads as a broken card -- and it is exactly what the
      * "Various" folder on this card did before this line existed: 105 files,
      * no rows, nothing said.
@@ -215,7 +218,7 @@ static void show_dir(void)
     const int others = music_dir_other_count();
 
     if (rows == 0 && others > 0)
-        td_widget_printf(s_message, "no FLAC here (%d other file%s)", others,
+        td_widget_printf(s_message, "no playable audio (%d other file%s)", others,
                          others == 1 ? "" : "s");
     else if (rows == 0 && s_cwd[0])
         td_widget_printf(s_message, "empty folder");
