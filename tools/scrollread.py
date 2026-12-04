@@ -13,8 +13,23 @@ left the top.
 
 That is the same limitation core-log entry 37 recorded against the other tool,
 and the same one that made `mem tasks` unreadable on a 40-column screen.
+
+IT OPENS THE WATCH BY USB SERIAL, THROUGH watch-screen.py's OWN RESOLVER, and
+that is not tidiness. This file used to open /dev/ttyACM0 unconditionally, and on
+this workstation that path is the TINYTANG -- so a run sent its keys into a
+different board's shell. That is the same fault watch-screen.py was fixed for
+(TOL-005: the two boards swap ttyACM numbers between reboots), and the fix belongs
+in one place rather than two: the port resolution and the refuse-if-not-Espressif
+guard are imported from that file.
 """
+import importlib.util
 import os, select, sys, termios, time, tty
+
+_WS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "watch-screen.py")
+_ws_spec = importlib.util.spec_from_file_location("watch_screen", _WS_PATH)
+_ws = importlib.util.module_from_spec(_ws_spec)
+_ws_spec.loader.exec_module(_ws)
+
 
 COLS, ROWS = 40, 26
 
@@ -116,10 +131,26 @@ class ScrollScreen:
 
 
 def main():
-    keys = sys.argv[1].encode().decode("unicode_escape").encode() if len(sys.argv) > 1 else b""
-    secs = float(sys.argv[2]) if len(sys.argv) > 2 else 4.0
+    argv = sys.argv[1:]
+    port = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--port":
+            port = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("--port="):
+            port = argv[i].split("=", 1)[1]
+            i += 1
+        else:
+            rest.append(argv[i])
+            i += 1
 
-    fd = os.open("/dev/ttyACM0", os.O_RDWR | os.O_NOCTTY)
+    keys = rest[0].encode().decode("unicode_escape").encode() if rest else b""
+    secs = float(rest[1]) if len(rest) > 1 else 4.0
+
+    # By-id resolution plus the identity check, refused before a byte is written.
+    fd = _ws.open_port(port or _ws.watch_port())
     tty.setraw(fd)
     # Drain whatever is in flight before sending, or the first read parses the
     # tail of the previous frame.
