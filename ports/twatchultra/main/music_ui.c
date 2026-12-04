@@ -121,8 +121,8 @@ static bool at_root(void)
  *
  * A FOLDER GETS A TRAILING SLASH, which is the whole visual grammar: the row is
  * something to descend into, and the slash says so without a second column or an
- * icon. A track loses its audio extension -- ".flac" or ".mp3" -- because on a
- * library where every admitted file carries one of two known extensions the
+ * icon. A track loses its audio extension -- ".flac", ".mp3" or ".wav" -- because
+ * on a library where every admitted file carries one of a few known extensions the
  * extension is four or five cells of a 34-cell row spent saying nothing, and
  * saying WHICH of the two it is says nothing a wearer acts on. It is the same
  * reasoning that removed the console prefix from the cartridge rows (entry 4).
@@ -157,6 +157,8 @@ static const char *item_text(td_widget_t *w, int index, int *fg, void *user)
         if (n > 5 && strcasecmp(name + n - 5, ".flac") == 0)
             snprintf(s_row, sizeof(s_row), "%.*s", (int)(n - 5), name);
         else if (n > 4 && strcasecmp(name + n - 4, ".mp3") == 0)
+            snprintf(s_row, sizeof(s_row), "%.*s", (int)(n - 4), name);
+        else if (n > 4 && strcasecmp(name + n - 4, ".wav") == 0)
             snprintf(s_row, sizeof(s_row), "%.*s", (int)(n - 4), name);
         else
             snprintf(s_row, sizeof(s_row), "%s", name);

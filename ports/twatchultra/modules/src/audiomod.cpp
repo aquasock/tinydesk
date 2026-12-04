@@ -1,5 +1,5 @@
 /*
- * audiomod.cpp - the audio decoders as ONE loadable module: FLAC and MP3.
+ * audiomod.cpp - the audio decoders as ONE loadable module: FLAC, MP3, WAV.
  *
  * THE POINT. micro-flac costs 31.7 KB inline in the app, where 24 KB of headroom
  * remained, and an MP3 decoder would cost more than either. As a module they run
@@ -13,17 +13,21 @@
  * command in this project's history names it that way, and a rename that breaks
  * muscle memory buys nothing.
  *
- * ONE BLOB, TWO FORMATS, CHOSEN BY SNIFFING THE CONTAINER. The firmware does not
- * say which decoder to use: the module looks at the first bytes it is handed.
- * "fLaC" is FLAC; "ID3" or a 0xFF frame sync is MPEG audio. That keeps
+ * ONE BLOB, THREE FORMATS, CHOSEN BY SNIFFING THE CONTAINER. The firmware does
+ * not say which decoder to use: the module looks at the first bytes it is handed.
+ * "fLaC" is FLAC; "ID3" or a 0xFF frame sync is MPEG audio; "RIFF....WAVE" is
+ * uncompressed PCM, which needs a parser rather than a codec. That keeps
  * `modcall_t` -- the ABI the firmware and every blob agree on -- unchanged, which
  * is worth more than the two bytes a format field would have cost.
  *
- * THE OUTPUT CONVENTION IS ONE, NOT TWO. micro-flac produces int32 samples
- * left-justified; minimp3 produces int16. Rather than teach the firmware two
- * conventions and have it branch on the handle's magic, the MP3 path expands its
- * int16 frame to int32 IN PLACE (see mp3_decode), so every format hands the
- * player the same thing. The player's loop is unchanged by the arrival of MP3.
+ * THE OUTPUT CONVENTION IS ONE, NOT THREE. micro-flac produces int32 samples
+ * left-justified; minimp3 produces int16 in 1 or 2 channels; WAV is bytes of
+ * 8, 16, 24 or 32 bits. Rather than teach the firmware a convention per format
+ * and have it branch on the handle's magic, EVERY format is normalised here to
+ * stereo interleaved int32 left-justified, in place. Mono is duplicated into
+ * both channels, which is not cosmetic: the player's write loop assumes stereo,
+ * so a mono stream used to play at half speed and garbled. The player's loop is
+ * unchanged by the arrival of either format.
  *
  * WHAT A MODULE MUST NOT DO, all of it learned the hard way:
  *   - no libc (it cannot resolve an external symbol)
@@ -41,6 +45,22 @@
 #include "modload.h"
 
 #include "micro_flac/flac_decoder.h"
+
+/*
+ * THE BYTE ROUTINES, DECLARED HERE RATHER THAN INCLUDED.
+ *
+ * A module cannot call libc, so <string.h> would only bring declarations -- but
+ * bringing it also brings whatever that header decides to declare for this
+ * configuration, and a blob has no business resolving any of it. These four are
+ * the whole set this file uses, and their definitions are in modshim.c:
+ * memcpy/memset through the host table, memcmp/memmove implemented locally.
+ */
+extern "C" {
+void *memcpy(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+int memcmp(const void *a, const void *b, size_t n);
+}
 
 #include <new>
 
@@ -96,16 +116,25 @@ typedef struct
     size_t last_consumed;
     uint32_t calls;
     /* ------------------------------------------- past the firmware's contract */
-    uint32_t id3_left;          /* ID3v2 bytes still to discard; MP3 only */
     uint32_t format;            /* AUDIO_FMT_* */
+    uint32_t skip;              /* bytes still to discard: an ID3v2 tag, or a
+                                 * WAV chunk this parser does not use */
+    uint32_t left;              /* WAV: PCM bytes remaining in the data chunk */
+    uint32_t need;              /* WAV: bytes still to collect for this chunk */
+    uint8_t phase;              /* WAV: parser state, see wav_decode() */
+    uint8_t fmt_got;            /* WAV: fmt bytes captured so far */
+    uint8_t pad[2];
+    uint8_t fmt[26];            /* WAV: the fmt chunk's first bytes, captured
+                                 * verbatim and decoded when complete */
 } audio_handle_t;
 
-_Static_assert(sizeof(audio_handle_t) == 40, "handle must keep 8-byte alignment for the decoders");
+_Static_assert(sizeof(audio_handle_t) == 80, "handle must keep 8-byte alignment for the decoders");
 
 #define FLAC_HANDLE_MAGIC   0x464C4143U     /* "FLAC" */
 #define MP3_HANDLE_MAGIC    0x4D503320U     /* "MP3 " */
+#define WAV_HANDLE_MAGIC    0x57415620U     /* "WAV " */
 
-enum { AUDIO_FMT_NONE = 0, AUDIO_FMT_FLAC = 1, AUDIO_FMT_MP3 = 2 };
+enum { AUDIO_FMT_NONE = 0, AUDIO_FMT_FLAC = 1, AUDIO_FMT_MP3 = 2, AUDIO_FMT_WAV = 3 };
 
 static inline void *decoder_at(audio_handle_t *h)
 {
@@ -134,6 +163,13 @@ static uint32_t sniff_format(const uint8_t *in, size_t n)
 
     if (n >= 3 && in[0] == 'I' && in[1] == 'D' && in[2] == '3')
         return AUDIO_FMT_MP3;
+
+    /* RIFF....WAVE. The four bytes BETWEEN them are the RIFF size, so the test
+     * is two four-byte strings with a gap -- which is also why the WAV branch
+     * needs twelve bytes before it can decide. */
+    if (n >= 12 && in[0] == 'R' && in[1] == 'I' && in[2] == 'F' && in[3] == 'F' &&
+        in[8] == 'W' && in[9] == 'A' && in[10] == 'V' && in[11] == 'E')
+        return AUDIO_FMT_WAV;
 
     if (n >= 2 && in[0] == 0xFF && (in[1] & 0xE0) == 0xE0)
         return AUDIO_FMT_MP3;
@@ -247,6 +283,42 @@ static int32_t mp3_frame(audio_handle_t *fh, modcall_t *call, size_t *consumed,
     for (size_t i = n16; i-- > 0;)
         ((int32_t *)call->pcm)[i] = (int32_t)out16[i] << 16;
 
+    /*
+     * MONO IS DUPLICATED INTO STEREO, AND THAT FIXES A REAL FAULT.
+     *
+     * The player's write loop assumes stereo: it computes `frames = samples/2`
+     * and calls sound_stream_write_stereo_wait(). A mono stream therefore
+     * reached it as half the frames it had, with one channel's worth of samples
+     * read as two -- audible as a file playing at half speed and garbled. That
+     * was true of every mono MP3 before this, and this board's reference
+     * library has at least one.
+     *
+     * Widening here rather than branching in the player keeps the rule the MP3
+     * path already established: EVERY FORMAT HANDS THE PLAYER THE SAME THING,
+     * stereo interleaved int32, so the player's loop is identical for all of
+     * them, and a player with channel-count branches is a place for the next bug.
+     *
+     * Backwards again, for the same reason: writing stereo slot i touches
+     * samples 2i and 2i+1 while reading mono slot i, so descending cannot
+     * overwrite a sample it has not read yet.
+     */
+    size_t n_out = n16;
+
+    if (info.channels == 1)
+    {
+        int32_t *pcm32 = (int32_t *)call->pcm;
+
+        if ((size_t)s * 2 > call->pcm_capacity)
+            return MODCALL_ERROR;
+
+        for (size_t i = (size_t)s; i-- > 0;)
+        {
+            pcm32[i * 2] = pcm32[i];
+            pcm32[i * 2 + 1] = pcm32[i];
+        }
+        n_out = (size_t)s * 2;
+    }
+
     if (s > 0 && !fh->ready)
     {
         fh->rate = info.hz;
@@ -255,8 +327,266 @@ static int32_t mp3_frame(audio_handle_t *fh, modcall_t *call, size_t *consumed,
         fh->ready = 1;
     }
 
-    *samples = n16;
+    *samples = n_out;
     return MODCALL_OK;
+}
+
+/* ------------------------------------------------------------------ WAV */
+
+/*
+ * WAV IS A CONTAINER, NOT A CODEC.
+ *
+ * RIFF....WAVE, then a chain of chunks: "fmt " describes the stream, "data"
+ * holds the samples, and everything else (LIST, INFO, bext, an embedded cover
+ * picture) is skipped by its declared length. So this is a parser rather than a
+ * decoder: no library, no tables, no allocations, and the samples are copied
+ * out with at most a width conversion.
+ *
+ * IT IS A STATE MACHINE BECAUSE A CHUNK BOUNDARY CAN LAND ANYWHERE. The caller
+ * hands over 16 KB windows that do not respect chunk boundaries, and a header
+ * may be far larger than a window (an embedded picture is easily hundreds of
+ * kilobytes), so every step records how much is still owed and resumes from
+ * there. That is the same discipline as the MP3 path's ID3 countdown, and it is
+ * why `skip` serves both.
+ *
+ * WHAT IS SUPPORTED IS STATED RATHER THAN ASSUMED: integer PCM, one or two
+ * channels, 8/16/24/32-bit, and the WAVE_FORMAT_EXTENSIBLE wrapper around that
+ * same PCM. Anything else -- float samples, ADPCM, more than two channels --
+ * returns ERROR, because a wrong guess here would play noise at the right rate
+ * and sound like a corrupt file rather than an unsupported one.
+ */
+static uint32_t wav_le16(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+}
+
+static uint32_t wav_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+enum { WAV_RIFF = 0, WAV_CHUNK = 1, WAV_SKIP = 2, WAV_FMT = 3, WAV_DATA = 4 };
+
+/* One sample, widened to the module's int32 left-justified convention. */
+static int32_t wav_sample(const uint8_t *p, uint32_t bits)
+{
+    switch (bits)
+    {
+    case 8:
+        /* Unsigned, centred on 128 -- the one width whose sign convention
+         * differs from every other, and the reason this is not a shift. */
+        return ((int32_t)p[0] - 128) << 24;
+    case 16:
+        return ((int32_t)(int16_t)wav_le16(p)) << 16;
+    case 24:
+    {
+        int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+
+        if (v & 0x800000)
+            v |= ~0xFFFFFF;         /* sign-extend 24 to 32 */
+        return v << 8;
+    }
+    default:
+        return (int32_t)wav_le32(p);   /* 32-bit needs no change */
+    }
+}
+
+static int32_t wav_decode(audio_handle_t *fh, modcall_t *call, size_t *consumed,
+                          size_t *samples)
+{
+    const uint8_t *in = call->in;
+    const size_t n = call->in_len;
+    size_t off = 0;
+
+    *samples = 0;
+
+    for (;;)
+    {
+        if (fh->phase == WAV_RIFF)
+        {
+            if (n - off < 12)
+                goto need_more;
+
+            if (memcmp(in + off, "RIFF", 4) != 0 || memcmp(in + off + 8, "WAVE", 4) != 0)
+            {
+                fh->last_result = -1;
+                *consumed = off;
+                return MODCALL_ERROR;
+            }
+            off += 12;
+            fh->phase = WAV_CHUNK;
+            continue;
+        }
+
+        if (fh->phase == WAV_CHUNK)
+        {
+            if (n - off < 8)
+                goto need_more;
+
+            const uint8_t *id = in + off;
+            const uint32_t sz = wav_le32(id + 4);
+
+            off += 8;
+
+            /* RIFF pads every chunk to an even length; the pad byte is not
+             * counted in the size. Forgetting that desynchronises the whole
+             * chunk chain on the first odd-sized comment. */
+            const uint32_t padded = sz + (sz & 1u);
+
+            if (memcmp(id, "fmt ", 4) == 0)
+            {
+                const uint32_t want = sz < sizeof(fh->fmt) ? sz : (uint32_t)sizeof(fh->fmt);
+
+                fh->need = want;
+                fh->fmt_got = 0;
+                fh->skip = padded - want;
+                fh->phase = WAV_FMT;
+                continue;
+            }
+
+            if (memcmp(id, "data", 4) == 0)
+            {
+                /* 0xFFFFFFFF means "streamed, length unknown": treat it as
+                 * open-ended and let the end of the file stop it. */
+                fh->left = sz;
+                fh->phase = WAV_DATA;
+                continue;
+            }
+
+            fh->skip = padded;
+            fh->phase = WAV_SKIP;
+            continue;
+        }
+
+        if (fh->phase == WAV_SKIP)
+        {
+            size_t take = n - off;
+
+            if (take > fh->skip)
+                take = fh->skip;
+            off += take;
+            fh->skip -= (uint32_t)take;
+
+            if (fh->skip)
+                goto need_more;
+
+            fh->phase = WAV_CHUNK;
+            continue;
+        }
+
+        if (fh->phase == WAV_FMT)
+        {
+            size_t take = n - off;
+
+            if (take > fh->need)
+                take = fh->need;
+
+            memcpy(fh->fmt + fh->fmt_got, in + off, take);
+            off += take;
+            fh->need -= (uint32_t)take;
+            fh->fmt_got = (uint8_t)(fh->fmt_got + take);
+
+            if (fh->need)
+                goto need_more;
+
+            const uint32_t tag = wav_le16(fh->fmt + 0);
+            const uint32_t channels = wav_le16(fh->fmt + 2);
+            const uint32_t rate = wav_le32(fh->fmt + 4);
+            const uint32_t bits = wav_le16(fh->fmt + 14);
+
+            bool pcm = (tag == 1);
+
+            /* WAVE_FORMAT_EXTENSIBLE wraps the same PCM in a GUID; the first two
+             * bytes of that GUID carry the actual format tag. */
+            if (tag == 0xFFFE && fh->fmt_got >= 26)
+                pcm = (wav_le16(fh->fmt + 24) == 1);
+
+            if (!pcm || channels < 1 || channels > 2 ||
+                (bits != 8 && bits != 16 && bits != 24 && bits != 32))
+            {
+                fh->last_result = -1;
+                *consumed = off;
+                return MODCALL_ERROR;
+            }
+
+            fh->rate = (int32_t)rate;
+            fh->channels = (int32_t)channels;
+            fh->bits = (int32_t)bits;
+            fh->ready = 1;
+
+            fh->phase = fh->skip ? WAV_SKIP : WAV_CHUNK;
+            continue;
+        }
+
+        /* ---------------------------------------------------------- WAV_DATA */
+        {
+            const uint32_t bps = (uint32_t)fh->bits / 8u;
+            const uint32_t bpframe = bps * (uint32_t)fh->channels;
+            size_t avail = n - off;
+
+            if (fh->left != 0xFFFFFFFFu && avail > fh->left)
+                avail = fh->left;
+
+            size_t frames = avail / bpframe;
+
+            /* The caller's buffer is int32 samples and this ALWAYS emits stereo
+             * (mono is duplicated), so the frame ceiling is capacity/2. */
+            const size_t max_frames = call->pcm ? call->pcm_capacity / 2 : 0;
+
+            if (frames > max_frames)
+                frames = max_frames;
+
+            if (frames == 0)
+            {
+                if (fh->left == 0)
+                {
+                    *consumed = off;
+                    return MODCALL_END;
+                }
+                if (!call->pcm)
+                {
+                    /* Header-only probe: nothing to write, but the parse has
+                     * advanced as far as the window allows. */
+                    *consumed = off;
+                    return MODCALL_OK;
+                }
+                goto need_more;
+            }
+
+            int32_t *out = call->pcm;
+
+            for (size_t f = 0; f < frames; f++)
+            {
+                const uint8_t *base = in + off + f * bpframe;
+
+                if (fh->channels == 1)
+                {
+                    const int32_t v = wav_sample(base, (uint32_t)fh->bits);
+
+                    out[f * 2] = v;
+                    out[f * 2 + 1] = v;
+                }
+                else
+                {
+                    for (uint32_t c = 0; c < 2; c++)
+                        out[f * 2 + c] = wav_sample(base + c * bps, (uint32_t)fh->bits);
+                }
+            }
+
+            off += frames * bpframe;
+            if (fh->left != 0xFFFFFFFFu)
+                fh->left -= (uint32_t)(frames * bpframe);
+
+            *samples = frames * 2;
+            *consumed = off;
+            return MODCALL_OK;
+        }
+    }
+
+need_more:
+    *consumed = off;
+    return off ? MODCALL_OK : MODCALL_NEED_INPUT;
 }
 
 /*
@@ -316,7 +646,8 @@ extern "C" int32_t mod_entry(modcall_t *call)
      * wrong guess here would decode noise at the wrong rate, which sounds like a
      * broken file rather than like an unsupported one.
      */
-    if (fh->magic != FLAC_HANDLE_MAGIC && fh->magic != MP3_HANDLE_MAGIC)
+    if (fh->magic != FLAC_HANDLE_MAGIC && fh->magic != MP3_HANDLE_MAGIC &&
+        fh->magic != WAV_HANDLE_MAGIC)
     {
         fh->format = sniff_format(call->in, call->in_len);
 
@@ -331,15 +662,27 @@ extern "C" int32_t mod_entry(modcall_t *call)
             mp3dec_init((mp3dec_t *)decoder_at(fh));
             fh->magic = MP3_HANDLE_MAGIC;
             fh->ready = 0;
-            fh->id3_left = 0;
+            fh->skip = 0;
 
             /* An ID3v2 tag is counted out before the first frame is looked for.
-             * A header that does not parse leaves id3_left at zero and the
-             * decoder is handed the bytes as they are, which is what an MP3 with
-             * no tag looks like anyway. */
+             * A header that does not parse leaves skip at zero and the decoder is
+             * handed the bytes as they are, which is what an MP3 with no tag looks
+             * like anyway. */
             if (call->in_len >= 3 && call->in[0] == 'I' && call->in[1] == 'D' &&
                 call->in[2] == '3')
-                fh->id3_left = id3_total(call->in, call->in_len);
+                fh->skip = id3_total(call->in, call->in_len);
+        }
+        else if (fh->format == AUDIO_FMT_WAV)
+        {
+            /* No decoder object: the parser's state IS the handle. Everything it
+             * needs is in the tail added for it, and it allocates nothing. */
+            fh->magic = WAV_HANDLE_MAGIC;
+            fh->ready = 0;
+            fh->phase = WAV_RIFF;
+            fh->skip = 0;
+            fh->left = 0;
+            fh->need = 0;
+            fh->fmt_got = 0;
         }
         else
         {
@@ -348,18 +691,36 @@ extern "C" int32_t mod_entry(modcall_t *call)
         }
     }
 
+    /* ----------------------------------------------------------- WAV */
+    if (fh->magic == WAV_HANDLE_MAGIC)
+    {
+        size_t consumed = 0, samples = 0;
+
+        const int32_t r = wav_decode(fh, call, &consumed, &samples);
+
+        fh->last_result = r;
+        fh->last_consumed = consumed;
+
+        if (call->consumed)
+            *call->consumed = consumed;
+        if (call->pcm_samples)
+            *call->pcm_samples = samples;
+
+        return r;
+    }
+
     /* ----------------------------------------------------------- MP3 */
     if (fh->magic == MP3_HANDLE_MAGIC)
     {
         size_t consumed = 0, samples = 0;
 
         /* Discarding tag bytes is a call that consumes and produces nothing. */
-        if (fh->id3_left)
+        if (fh->skip)
         {
-            const size_t take = call->in_len < fh->id3_left ? call->in_len
-                                                            : fh->id3_left;
+            const size_t take = call->in_len < fh->skip ? call->in_len
+                                                            : fh->skip;
 
-            fh->id3_left -= (uint32_t)take;
+            fh->skip -= (uint32_t)take;
             if (call->consumed)
                 *call->consumed = take;
             if (call->pcm_samples)
