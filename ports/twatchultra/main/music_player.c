@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -71,7 +72,7 @@ __attribute__((unused)) static const char *TAG = "music";
 #define MODFLAC_STACK       8192
 #define MODFLAC_PRIO        3
 
-static char s_path[128];
+static char s_path[MUSIC_PATH_MAX];
 static TaskHandle_t s_task;
 static volatile bool s_stop;
 static volatile int s_state;
@@ -560,136 +561,247 @@ static bool play(const char *path, int index)
     return start(path, index);
 }
 
-/* ------------------------------------------------------------- playlist */
+/* -------------------------------------------------------------- browser */
 
 /*
- * THE NAMES LIVE IN PSRAM, AND THEY HAVE TO.
+ * THE LISTING LIVES IN PSRAM, AND IT HAS TO.
  *
- * 256 entries of 72 bytes is 18 KB, which as a static array would be internal
+ * 512 rows of 161 bytes is 82 KB, which as a static array would be internal
  * DRAM -- the pool this board is short of, and the same mistake that once
  * pushed `ssh start` under its floor when the Tamagotchi's dirty-row tables
- * were .bss. A static array here would also be paid whether or not anyone opens
- * the Music window, so the pool is heap-allocated on the first scan.
+ * were .bss (EMU-018). A static array here would also be paid whether or not
+ * anyone opens the Music window, so the pool is heap-allocated on the first
+ * listing.
  *
- * The names are what the list shows and what a path is built from: the
- * directory is stored once, so a track is dir + "/" + name at play time. That
- * keeps the pool small and means a card whose directory is renamed needs only a
- * rescan, not 256 paths rewritten.
+ * ONE LEVEL AT A TIME is what keeps the pool from being the library's size: the
+ * walk is the window's, so only the folder that is on the glass is read. The
+ * tree on this card is 3774 audio files across 187 folders and five levels.
  */
-static char *s_names;
-static int s_name_count;
-static char s_dir[128];
-
-/* One entry from readdir: kept when it is a .flac and the pool has room. */
-static bool track_add(const char *name)
+typedef struct
 {
-    /* .flac only, case-insensitively: the card has been written from a PC and
-     * from this watch, and a .FLAC that the decoder would play must be listed. */
+    char name[MUSIC_NAME_MAX];
+    uint8_t is_dir;
+} music_entry_t;
+
+static music_entry_t *s_ent;
+static int s_count;
+static int s_other;          /* regular files skipped: not a format this build plays */
+static bool s_truncated;
+static char s_dir[MUSIC_PATH_MAX];
+
+/* What this player can decode, case-insensitively -- the card has been written
+ * from a PC and from this watch, and a .FLAC the decoder would play must be
+ * listed. This is the ONE place a format is admitted, so the next cycle adds
+ * MP3 here and nowhere else. */
+static bool name_is_flac(const char *name)
+{
     const size_t n = strlen(name);
     static const char ext[] = ".flac";
 
     if (n <= sizeof(ext) - 1)
         return false;
-    if (strcasecmp(name + n - (sizeof(ext) - 1), ext) != 0)
-        return false;
-    if (s_name_count >= MUSIC_TRACK_MAX)
-        return false;
-
-    char *slot = s_names + (size_t)s_name_count * MUSIC_NAME_MAX;
-
-    snprintf(slot, MUSIC_NAME_MAX, "%s", name);
-    s_name_count++;
-    return true;
+    return strcasecmp(name + n - (sizeof(ext) - 1), ext) == 0;
 }
 
-int music_tracks_scan(const char *dir)
+/*
+ * HOW A ROW IS CLASSIFIED, AND WHY IT IS NOT stat().
+ *
+ * The obvious way to ask "is this a folder" is stat() on the composed path.
+ * That is what sdpaths.c does for one path, and it is fine there. Here it would
+ * be paid once per entry, and FatFS's f_stat() scans a directory from its first
+ * sector every call -- so classifying n entries costs O(n squared) directory
+ * reads. The largest folder on the library this was written for holds 349 files
+ * (Eragon 2), which is about 61,000 entry comparisons on an SD card, for a
+ * question the directory listing already answered.
+ *
+ * ESP-IDF's FATFS VFS sets d_type on every entry it returns
+ * (components/fatfs/vfs/vfs_fat.c, vfs_fat_readdir_r: AM_DIR -> DT_DIR,
+ * otherwise DT_REG), so the classification is free with the readdir that
+ * produced the name. DT_UNKNOWN is what a backend that does not fill it reports,
+ * and only then is stat() used -- so this is correct on any VFS and cheap on the
+ * one this board has.
+ */
+static char s_probe[MUSIC_PATH_MAX];
+
+static bool entry_is_folder(const char *dir, const char *name, uint8_t dtype)
+{
+    if (dtype == DT_DIR)
+        return true;
+    if (dtype != DT_UNKNOWN)
+        return false;
+
+    /* The fallback. The buffer is static rather than on the stack because this
+     * runs on the desktop's UI task, whose 6,144-byte stack carries a measured
+     * 2,704 bytes of margin (core-log entry 41); and every caller of
+     * music_dir_list() is the Music window on one task, so there is no second
+     * writer to race. */
+    struct stat st;
+
+    const size_t dl = strlen(dir);
+    const size_t nl = strlen(name);
+
+    if (dl + 1 + nl >= sizeof(s_probe))
+        return false;
+
+    memcpy(s_probe, dir, dl);
+    s_probe[dl] = '/';
+    memcpy(s_probe + dl + 1, name, nl + 1);
+
+    if (stat(s_probe, &st) != 0)
+        return false;
+    return S_ISDIR(st.st_mode);
+}
+
+/* Folders first, then names in NATURAL order -- see music_name_cmp(): a plain
+ * byte comparison puts "Disc 10" before "Disc 2", which on this card's ten-disc
+ * set is the difference between a shelf and a shuffled pile. A directory holding
+ * "CD1", "CD2" and thirty tracks then reads as two folders and the album, which
+ * is how a person looks at it. */
+static int by_row(const void *a, const void *b)
+{
+    const music_entry_t *x = a;
+    const music_entry_t *y = b;
+
+    if (x->is_dir != y->is_dir)
+        return x->is_dir ? -1 : 1;
+    return music_name_cmp(x->name, y->name);
+}
+
+int music_dir_list(const char *dir)
 {
     if (!dir || !dir[0])
         return -1;
 
-    if (!s_names)
+    /* A directory deeper than this app can name is not descended into: every
+     * path has to fit MUSIC_PATH_MAX, and refusing here is what makes that true
+     * rather than hoped for. */
+    if (strlen(dir) >= MUSIC_DIR_MAX)
     {
-        s_names = heap_caps_malloc((size_t)MUSIC_TRACK_MAX * MUSIC_NAME_MAX,
-                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_names)
+        ESP_LOGW(TAG, "refusing %s: deeper than %d characters", dir, MUSIC_DIR_MAX - 1);
+        return -1;
+    }
+
+    if (!s_ent)
+    {
+        s_ent = heap_caps_malloc((size_t)MUSIC_ENTRY_MAX * sizeof(*s_ent),
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_ent)
             return -1;
     }
 
-    /* A scan invalidates the index, so a playing track is stopped first. */
-    if (s_task)
-    {
-        s_stop = true;
-        for (int i = 0; i < 200 && s_task; i++)
-            vTaskDelay(pdMS_TO_TICKS(10));
-        s_index = -1;
-    }
-
-    s_name_count = 0;
+    s_count = 0;
+    s_other = 0;
+    s_truncated = false;
     snprintf(s_dir, sizeof(s_dir), "%s", dir);
 
     DIR *d = opendir(dir);
 
+    /* -1, not 0: the window tries several roots in order and needs to tell "not
+     * here" from "here and empty". */
     if (!d)
-        return 0;      /* no card, no directory: an empty list, not an error */
+        return -1;
 
     struct dirent *e;
 
     while ((e = readdir(d)) != NULL)
-        track_add(e->d_name);
+    {
+        /* ".", ".." and the card's own dotfiles. */
+        if (e->d_name[0] == '.')
+            continue;
+
+        /* Decided before the name is copied, because it decides whether the row
+         * is shown at all. The type comes with the listing; see entry_is_folder. */
+        const bool folder = entry_is_folder(dir, e->d_name, e->d_type);
+
+        if (!folder && !name_is_flac(e->d_name))
+        {
+            /* Counted rather than silently dropped, so the window can explain an
+             * apparently empty folder (see music_dir_other_count). */
+            s_other++;
+            continue;
+        }
+
+        /* A name that does not fit is SKIPPED, not truncated: a truncated name
+         * builds a path that opens nothing, which reads as a broken track. */
+        if (strlen(e->d_name) >= MUSIC_NAME_MAX)
+        {
+            ESP_LOGW(TAG, "skip %s/%s: name does not fit", dir, e->d_name);
+            continue;
+        }
+
+        if (s_count >= MUSIC_ENTRY_MAX)
+        {
+            s_truncated = true;
+            break;
+        }
+
+        snprintf(s_ent[s_count].name, MUSIC_NAME_MAX, "%s", e->d_name);
+        s_ent[s_count].is_dir = folder ? 1 : 0;
+        s_count++;
+    }
     closedir(d);
 
-    /*
-     * SORTED, because readdir order on FAT is the directory's on-disk order --
-     * which is the order the files were copied, so a card written by an album
-     * ripper lists 01, 10, 11, 02. A playlist is read by a person.
-     *
-     * Insertion sort: 256 entries at most, run once per scan, and it costs no
-     * stack worth measuring.
-     */
-    for (int i = 1; i < s_name_count; i++)
-    {
-        char tmp[MUSIC_NAME_MAX];
+    if (s_count > 1)
+        qsort(s_ent, (size_t)s_count, sizeof(s_ent[0]), by_row);
 
-        snprintf(tmp, sizeof(tmp), "%s", s_names + (size_t)i * MUSIC_NAME_MAX);
-        int j = i - 1;
-
-        while (j >= 0 && strcasecmp(s_names + (size_t)j * MUSIC_NAME_MAX, tmp) > 0)
-        {
-            memcpy(s_names + (size_t)(j + 1) * MUSIC_NAME_MAX,
-                   s_names + (size_t)j * MUSIC_NAME_MAX, MUSIC_NAME_MAX);
-            j--;
-        }
-        memcpy(s_names + (size_t)(j + 1) * MUSIC_NAME_MAX, tmp, MUSIC_NAME_MAX);
-    }
-
-    return s_name_count;
+    return s_count;
 }
 
-int music_track_count(void)
+int music_dir_count(void)
 {
-    return s_name_count;
+    return s_count;
 }
 
-const char *music_track_name(int index)
+bool music_dir_is_folder(int index)
 {
-    if (!s_names || index < 0 || index >= s_name_count)
+    if (!s_ent || index < 0 || index >= s_count)
+        return false;
+    return s_ent[index].is_dir != 0;
+}
+
+const char *music_dir_name(int index)
+{
+    if (!s_ent || index < 0 || index >= s_count)
         return "";
-    return s_names + (size_t)index * MUSIC_NAME_MAX;
+    return s_ent[index].name;
 }
 
-const char *music_tracks_dir(void)
+const char *music_dir_current(void)
 {
     return s_dir;
 }
 
-const char *music_track_path(int index)
+bool music_dir_truncated(void)
 {
-    static char path[sizeof(s_dir) + MUSIC_NAME_MAX + 2];
+    return s_truncated;
+}
 
-    if (!s_dir[0] || index < 0 || index >= s_name_count)
+int music_dir_other_count(void)
+{
+    return s_other;
+}
+
+const char *music_dir_path(int index)
+{
+    static char path[MUSIC_PATH_MAX];
+
+    if (!s_dir[0] || index < 0 || index >= s_count)
         return NULL;
 
-    snprintf(path, sizeof(path), "%s/%s", s_dir, music_track_name(index));
+    /* COMPOSED WITH LENGTHS, not with "%s/%s", so the guarantee music_dir_list()
+     * makes about the two sizes is the one the compiler can see too. Both are
+     * checked rather than trusted: a returned NULL is a row the window cannot
+     * play, which is honest, and a silently shortened path would be a track that
+     * fails to open for no visible reason. */
+    const size_t dl = strlen(s_dir);
+    const size_t nl = strlen(s_ent[index].name);
+
+    if (dl + 1 + nl >= sizeof(path))
+        return NULL;
+
+    memcpy(path, s_dir, dl);
+    path[dl] = '/';
+    memcpy(path + dl + 1, s_ent[index].name, nl + 1);
     return path;
 }
 
@@ -697,11 +809,25 @@ const char *music_track_path(int index)
 
 bool music_play_index(int index)
 {
-    const char *path = music_track_path(index);
+    /* A folder is not a track: the window descends into it instead. Refusing
+     * here as well keeps the shell and the self-test from handing the decoder a
+     * directory, which would fail as "cannot open file" and read as a fault. */
+    if (music_dir_is_folder(index))
+        return false;
+
+    const char *path = music_dir_path(index);
 
     if (!path)
         return false;
     return play(path, index);
+}
+
+const char *music_playing_path(void)
+{
+    /* s_path is what start() wrote, and it is NOT cleared when a track ends: the
+     * last track started is the useful answer for a window that keeps naming it
+     * after it finishes. */
+    return s_path;
 }
 
 bool music_play_path(const char *path)

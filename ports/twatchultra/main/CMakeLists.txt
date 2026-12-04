@@ -136,14 +136,6 @@ if(TD_IS_SLOTB)
     target_link_options(${COMPONENT_LIB} PUBLIC "-Wl,--undefined=slotb_force_link")
 endif()
 
-# DIAGNOSTIC BUILD ONLY. Defines a Music-window self-test that runs at boot and
-# leaves its answer in /fs/root/musicboot.txt, because the display mirror and a
-# focused window cannot be trusted to report one. Uncomment to run it, and
-# comment it out again once the question is answered -- it delays boot by six
-# seconds and plays audio nobody asked for.
-# target_compile_definitions(${COMPONENT_LIB} PRIVATE MUSIC_UI_SELFTEST=1)
-
-
 # Its own update feed: this image draws to a QSPI AMOLED, and the esp32s3
 # image would replace it with one that talks to a UART.
 target_compile_definitions(${COMPONENT_LIB} PRIVATE TD_UPDATE_BOARD="twatchultra")

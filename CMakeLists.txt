@@ -509,6 +509,23 @@ if(TD_BUILD_TESTS)
     target_compile_options(test_maps_crc PRIVATE ${TD_WARNINGS})
     add_test(NAME test_maps_crc COMMAND test_maps_crc)
 
+    # The Music window's path line: how a 130-character directory becomes 38
+    # cells. Every failure here looks like the browser being in the wrong
+    # folder, so it is cheaper to test than to read off the glass.
+    add_executable(test_music_pathline tests/test_music_pathline.c)
+    target_include_directories(test_music_pathline PRIVATE ports/twatchultra/main)
+    set_target_properties(test_music_pathline PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_compile_options(test_music_pathline PRIVATE ${TD_WARNINGS})
+    add_test(NAME test_music_pathline COMMAND test_music_pathline)
+
+    # The Music window's row order: natural ordering, so "Disc 10" follows
+    # "Disc 9" instead of "Disc 1".
+    add_executable(test_music_order tests/test_music_order.c)
+    target_include_directories(test_music_order PRIVATE ports/twatchultra/main)
+    set_target_properties(test_music_order PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_compile_options(test_music_order PRIVATE ${TD_WARNINGS})
+    add_test(NAME test_music_order COMMAND test_music_order)
+
     # The gamepad decoder, against a real controller's descriptor and reports.
     # The file it tests needs ESP headers, so it is compiled with stub includes
     # that provide only what it references -- which is the point: if the decoder

@@ -646,12 +646,6 @@ bool link_init(void)
     modload_selftest_call();
 #endif
 
-#ifdef MUSIC_UI_SELFTEST
-    /* DIAGNOSTIC BUILD ONLY: exercise the Music window's scan-and-play path at
-     * boot and leave the answer in /fs/root/musicboot.txt. */
-    music_ui_selftest();
-#endif
-
     /* The USB-C port's saved role (board keys usb.host, usb.dac), applied now:
      * after the board keys are loaded, and before anything has opened a file on
      * the SD card, because the USB audio stream's DMA memory has to be taken

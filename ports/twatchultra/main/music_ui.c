@@ -1,18 +1,37 @@
 /*
- * music_ui.c - the Music window: a playlist, and the transport under it.
+ * music_ui.c - the Music window: a folder browser, and the transport under it.
  *
  * THE LAYOUT IS TINYPHOSPHOR'S, SHRUNK. That player is the reference for how a
  * music app should read on a small screen -- the library fills the window, the
  * track it is on and its time sit just above a row of transport buttons, and
- * the buttons never move -- so this is the same shape at watch size: a folder
- * line, the list with a scrollbar, then now-playing, elapsed time and four
- * buttons. What it does NOT have is the progress bar; see below.
+ * the buttons never move -- so this is the same shape at watch size: a path
+ * line, the list with a scrollbar, then now-playing, elapsed time and the
+ * transport. What it does NOT have is the progress bar; see below.
+ *
+ * IT WALKS THE CARD ONE FOLDER AT A TIME. A music library is a tree, not a
+ * list: the card this was written for holds 3774 audio files across 187 folders
+ * and five levels, and the flat scan this window used to do could only ever
+ * show the files sitting in one directory. Descending is a call to
+ * music_dir_list() with the child path, which is the same shape gbpick.c uses
+ * for cartridges -- one directory read per screen, so opening the window costs
+ * one folder however large the library is.
+ *
+ * THE KEYS ARE THE PICKER'S, BECAUSE THEY ARE THE SAME PROBLEM. Enter on a
+ * folder descends, Enter on a track plays, and a bar climbs out. That bar is
+ * BLANK AND INERT AT THE ROOT rather than a press that does nothing: a control
+ * that is drawn and dead is the label/duty disagreement this port has removed
+ * six times (entries 15, 17, 23, 26, 31, 34).
  *
  * IT IS A VIEW ONTO music_player, NEVER A SECOND PLAYER. Playback lives in one
  * task that owns the amplifier; this window calls music_play_index() and reads
  * music_status_get() twice a second. That is why closing the window does not
  * stop the music, and why the shell's `music` command and the Play button can
  * never both hold the speaker.
+ *
+ * THE HIGHLIGHT IS A PATH, NOT A ROW NUMBER. A listing changes as the wearer
+ * browses, so "row 4 is playing" would light up whatever happens to sit fourth
+ * in the folder now on the glass. music_playing_path() is compared instead,
+ * which stays right in another folder, and after the track has finished.
  *
  * WHY THERE IS NO PROGRESS BAR. TinyPhosphor draws one for the formats whose
  * headers carry a length. A FLAC stream does carry total_samples in STREAMINFO,
@@ -24,6 +43,7 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "music_player.h"
 
@@ -34,18 +54,32 @@
 #define WIN_W   38
 #define WIN_H   20
 
-/* Where music is looked for, in order. The organised card layout first: that is
- * where the real tracks live on this watch. /sd/media/audio is where the
- * generated test tones were put, so a card with no library still has something
- * to prove the path with. */
-static const char *const k_dirs[] = {
-    "/sd/ROCKBOX/Audio",
+/*
+ * Where music is looked for, in order.
+ *
+ * THE ORDER IS WHICH CARD IS IN THE WATCH, not which layout is nicer. This
+ * watch's card keeps its library at /sd/media/audio beside the emulator trees,
+ * so that is asked first and normally succeeds on the first call. /sd/ROCKBOX/
+ * Audio is the layout of a card taken out of a Rockbox player -- a reference
+ * tree exists for this project but is not the shipped card -- and it is kept
+ * second so a card set up that way works with no code change. /sd/music is the
+ * plainest name of all, so a hand-made card needs no layout at all.
+ *
+ * A root that does not exist costs one failed opendir and the scan moves on.
+ */
+static const char *const k_roots[] = {
     "/sd/media/audio",
+    "/sd/ROCKBOX/Audio",
     "/sd/music",
 };
 
 static td_window_t *s_win;
-static td_widget_t *s_list, *s_folder, *s_now, *s_status, *s_message;
+static td_widget_t *s_list, *s_path, *s_up, *s_now, *s_status, *s_message;
+
+/* The root that was found, and the directory the list is showing. Both are ""
+ * before the first scan, and s_root == s_cwd means "at the top". */
+static char s_root[MUSIC_PATH_MAX];
+static char s_cwd[MUSIC_PATH_MAX];
 
 /* Last drawn state, so the window only repaints when something moved: a 500 ms
  * tick that invalidated unconditionally would redraw the whole desktop twice a
@@ -55,8 +89,17 @@ static int s_shown_index = -2;
 static uint32_t s_shown_seconds;
 static bool s_shown_running;
 
-/* The directory the current list came from, NULL before the first scan. */
-static const char *s_scanned;
+/* The row the playing track was started from, so "next" after it finishes means
+ * the next row after the one it came from rather than after wherever the
+ * highlight has since been moved to. */
+static int s_play_row = -1;
+
+/* The player state as of the last tick THIS WINDOW ran, which is what makes an
+ * ending witnessed rather than assumed. Seeded on open; see on_tick(). */
+static int s_last_state = -1;
+
+/* The last component of a path: what a status line has room to name. */
+static const char *base_name(const char *path);
 
 static void fmt_time(char *out, size_t cap, uint32_t seconds)
 {
@@ -64,25 +107,120 @@ static void fmt_time(char *out, size_t cap, uint32_t seconds)
              (unsigned)(seconds % 60u));
 }
 
-static void refresh_list(void)
+static bool at_root(void)
 {
-    td_list_set_count(s_list, music_track_count());
-    td_list_select(s_list, 0);
+    return s_root[0] && strcmp(s_cwd, s_root) == 0;
 }
 
-/* The list asks for a row's text as it draws it, which is also where a row gets
- * its colour: the track being played is drawn in the accent colour. */
+/* The path line's own shaping rule lives in music_player.h, because it is the
+ * one piece of this window with edges worth a host test (see music_path_line). */
+#define PATH_LINE_MAX (WIN_W)
+
+/*
+ * One row of the list, drawn as the list reaches it.
+ *
+ * A FOLDER GETS A TRAILING SLASH, which is the whole visual grammar: the row is
+ * something to descend into, and the slash says so without a second column or an
+ * icon. A track loses its ".flac", because on a library where every admitted
+ * file carries the same extension the extension is four cells of a 34-cell row
+ * spent saying nothing -- the same reasoning that removed the console prefix
+ * from the cartridge rows (entry 4).
+ *
+ * The return value is a single scratch buffer. That is safe because the list
+ * callbacks are consumed immediately -- widgets.c draws each row as it asks for
+ * it, and the type-ahead helper does the same -- not retained.
+ */
+static char s_row[MUSIC_NAME_MAX + 2];
+
 static const char *item_text(td_widget_t *w, int index, int *fg, void *user)
 {
     (void)w;
     (void)user;
 
-    music_status_t st;
+    s_row[0] = '\0';
 
-    music_status_get(&st);
-    if (st.running && st.index == index)
-        *fg = td_theme()->accent;
-    return music_track_name(index);
+    const char *name = music_dir_name(index);
+    const char *path = music_dir_path(index);
+
+    if (!name || !name[0] || !path)
+        return "";
+
+    if (music_dir_is_folder(index))
+    {
+        snprintf(s_row, sizeof(s_row), "%s/", name);
+    }
+    else
+    {
+        const size_t n = strlen(name);
+
+        if (n > 5 && strcasecmp(name + n - 5, ".flac") == 0)
+            snprintf(s_row, sizeof(s_row), "%.*s", (int)(n - 5), name);
+        else
+            snprintf(s_row, sizeof(s_row), "%s", name);
+
+        /* THE ROW THAT IS PLAYING, MATCHED BY PATH. music_playing_path() is
+         * "" until something has been started, so an unplayed window highlights
+         * nothing rather than row 0. */
+        const char *playing = music_playing_path();
+
+        if (playing[0] && strcmp(playing, path) == 0)
+            *fg = td_theme()->accent;
+    }
+
+    return s_row;
+}
+
+/* The last component of a path: what a status line has room to name. */
+static const char *base_name(const char *path)
+{
+    const char *slash;
+
+    if (!path || !path[0])
+        return "Nothing";
+
+    slash = strrchr(path, '/');
+    return slash && slash[1] ? slash + 1 : path;
+}
+
+/* Redraw everything that depends on WHICH directory is showing: the path line,
+ * the list's contents, the bar's duty, and the count in the status line. */
+static void show_dir(void)
+{
+    /* SIZED TO THE LINE, NOT TO THE PATH: fmt_path_line() decides what to show
+     * from the space it is given, and handing it a buffer the size of a path
+     * would make it think the whole path fits. */
+    char line[PATH_LINE_MAX + 1];
+
+    music_path_line(line, sizeof(line), s_cwd);
+    td_widget_printf(s_path, "%s", line);
+
+    td_list_set_count(s_list, music_dir_count());
+    td_list_select(s_list, 0);
+
+    /* The way out exists only where there is somewhere to climb to. Not drawn
+     * and not focusable is the honest form of "there is no up here": an empty
+     * box that still answered a press would be the phantom button. */
+    td_widget_set_visible(s_up, s_cwd[0] && !at_root());
+
+    /*
+     * AN EMPTY LIST NEEDS A REASON, because there are two of them and they mean
+     * opposite things. A folder with nothing in it is the wearer's card; a
+     * folder full of MP3s is this build's limit, and this cycle only admits
+     * FLAC. Showing than an empty list for the second case is the sort of
+     * silence that reads as a broken card -- and it is exactly what the
+     * "Various" folder on this card did before this line existed: 105 files,
+     * no rows, nothing said.
+     */
+    const int rows = music_dir_count();
+    const int others = music_dir_other_count();
+
+    if (rows == 0 && others > 0)
+        td_widget_printf(s_message, "no FLAC here (%d other file%s)", others,
+                         others == 1 ? "" : "s");
+    else if (rows == 0 && s_cwd[0])
+        td_widget_printf(s_message, "empty folder");
+    else
+        td_widget_printf(s_message, "");
 }
 
 static void show_status(void)
@@ -91,7 +229,10 @@ static void show_status(void)
 
     music_status_get(&st);
 
-    if (st.running && st.index >= 0)
+    /* RUNNING, NOT "running from the playlist": a track started from the shell
+     * has index -1, and testing the index made this window say "Nothing playing"
+     * over audible music. The name comes from the path either way. */
+    if (st.running)
     {
         char line[48];
         char t[12];
@@ -109,22 +250,25 @@ static void show_status(void)
         else
             snprintf(line, sizeof(line), "%s  %s", t,
                      st.state == 1 ? "playing" : "stopping");
-        td_widget_printf(s_now, "%s", music_track_name(st.index));
+        /* The NAME COMES FROM THE PATH, not from st.index: the index is a row
+         * in whatever listing is on the glass, and the wearer may have browsed
+         * away from the folder the track was started in. */
+        td_widget_printf(s_now, "%s", base_name(music_playing_path()));
         td_widget_printf(s_status, "%s", line);
     }
     else if (st.state == 2 || st.state == 3)
     {
         /* Finished or failed: say which, and keep the last track named so the
          * window does not look empty once a track ends. */
-        td_widget_printf(s_now, "%s", st.index >= 0 ? music_track_name(st.index)
-                                                    : "Nothing");
+        td_widget_printf(s_now, "%s", base_name(music_playing_path()));
         td_widget_printf(s_status, "%s%s%s", st.state == 2 ? "finished" : "error",
                          st.message[0] ? ": " : "", st.message);
     }
     else
     {
         td_widget_printf(s_now, "Nothing playing");
-        td_widget_printf(s_status, "%d tracks", music_track_count());
+        td_widget_printf(s_status, "%d items%s", music_dir_count(),
+                         music_dir_truncated() ? " (partial)" : "");
     }
 
     const uint32_t secs = st.seconds;
@@ -148,9 +292,16 @@ static void on_play(td_widget_t *w, void *user)
 
     const int sel = td_list_selected(s_list);
 
-    if (sel < 0 || sel >= music_track_count())
+    if (sel < 0 || sel >= music_dir_count())
     {
         td_widget_printf(s_message, "no track selected");
+        return;
+    }
+    if (music_dir_is_folder(sel))
+    {
+        /* Play on a folder is not an error worth a message box; it is the same
+         * thing the window does when Enter lands on one. */
+        td_widget_printf(s_message, "that is a folder");
         return;
     }
     if (!music_play_index(sel))
@@ -158,6 +309,7 @@ static void on_play(td_widget_t *w, void *user)
         td_widget_printf(s_message, "cannot start the player");
         return;
     }
+    s_play_row = sel;
     td_widget_printf(s_message, "");
     show_status();
 }
@@ -172,12 +324,35 @@ static void on_stop(td_widget_t *w, void *user)
     show_status();
 }
 
+/* The next row after `from` that is a FILE, or -1 when the folder has none
+ * further on. Folders are skipped rather than played, which is what makes Next
+ * mean "the next track of this album" instead of "descend into the next CD". */
+static int next_track_row(int from)
+{
+    const int count = music_dir_count();
+
+    for (int i = from + 1; i < count; i++)
+        if (!music_dir_is_folder(i))
+            return i;
+    return -1;
+}
+
+static void play_row(int row)
+{
+    td_list_select(s_list, row);
+    if (music_play_index(row))
+        s_play_row = row;
+    else
+        td_widget_printf(s_message, "cannot start the player");
+    show_status();
+}
+
 /* Prev and Next step the selection AND play it when something is already
  * playing, which is what a transport button means. With nothing playing they
  * only move the highlight, so browsing does not start audio. */
 static void step(int direction)
 {
-    const int count = music_track_count();
+    const int count = music_dir_count();
 
     if (count <= 0)
         return;
@@ -186,17 +361,28 @@ static void step(int direction)
     int sel = td_list_selected(s_list);
 
     music_status_get(&st);
-    sel += direction;
 
-    if (sel < 0)
-        sel = count - 1;
-    if (sel >= count)
-        sel = 0;
+    /* Walk in `direction` until a file is found, wrapping once. */
+    for (int n = 0; n < count; n++)
+    {
+        sel += direction;
+
+        if (sel < 0)
+            sel = count - 1;
+        if (sel >= count)
+            sel = 0;
+
+        if (!music_dir_is_folder(sel))
+            break;
+    }
 
     td_list_select(s_list, sel);
 
     if (st.running)
-        (void)music_play_index(sel);
+    {
+        if (music_play_index(sel))
+            s_play_row = sel;
+    }
     show_status();
 }
 
@@ -214,7 +400,131 @@ static void on_next(td_widget_t *w, void *user)
     step(1);
 }
 
-/* Enter or a double click on a row plays it. */
+/* Strip the last component from a path in place. "/sd/a/b" becomes "/sd/a",
+ * and one component below the root becomes the root itself. */
+static void path_parent(char *path)
+{
+    char *slash = strrchr(path, '/');
+
+    if (!slash || slash == path)
+        return;
+    *slash = '\0';
+}
+
+static void on_up(td_widget_t *w, void *user)
+{
+    (void)w;
+    (void)user;
+
+    if (!s_cwd[0] || at_root())
+        return;
+
+    /* Remember what is about to be left, so coming back out puts the highlight
+     * on the folder that was just inside rather than at the top of the list. A
+     * name too long to be a row cannot be reselected, because no listing could
+     * have held it; that case is skipped rather than truncated into a name that
+     * matches a different folder. */
+    char left[MUSIC_NAME_MAX];
+    const char *here = base_name(s_cwd);
+
+    left[0] = '\0';
+    if (here && strlen(here) < sizeof(left))
+        snprintf(left, sizeof(left), "%s", here);
+
+    /* A parent is still a directory, so it has to fit MUSIC_DIR_MAX -- the
+     * listing this window is showing was admitted under that limit. Checked
+     * rather than assumed, because a truncated parent is a path that goes
+     * somewhere else entirely. */
+    char parent[MUSIC_DIR_MAX];
+    const size_t cl = strlen(s_cwd);
+
+    if (cl >= sizeof(parent))
+    {
+        td_widget_printf(s_message, "path too deep to climb");
+        return;
+    }
+
+    memcpy(parent, s_cwd, cl + 1);
+    path_parent(parent);
+
+    /* A parent that walked out of the root is not a place this app goes. The
+     * root was itself admitted by music_dir_list(), so it fits; checked anyway
+     * for the same reason as above. */
+    if (strlen(parent) < strlen(s_root))
+    {
+        const size_t rl = strlen(s_root);
+
+        if (rl >= sizeof(parent))
+        {
+            td_widget_printf(s_message, "library path is too long");
+            return;
+        }
+        memcpy(parent, s_root, rl + 1);
+    }
+
+    if (music_dir_list(parent) < 0)
+    {
+        td_widget_printf(s_message, "cannot read that folder");
+        return;
+    }
+
+    snprintf(s_cwd, sizeof(s_cwd), "%s", parent);
+    td_widget_printf(s_message, "");
+    show_dir();
+
+    /* Reselect the folder just left. show_dir() selected row 0, so this is a
+     * move rather than a second listing. */
+    if (!left[0])
+        return;
+
+    for (int i = 0; i < music_dir_count(); i++)
+    {
+        if (strcmp(music_dir_name(i), left) == 0)
+        {
+            td_list_select(s_list, i);
+            break;
+        }
+    }
+}
+
+/*
+ * THE CHILD PATH IS A STATIC, NOT A STACK ARRAY, for the same reason the walker's
+ * probe is: this runs on the desktop's UI task, whose stack margin is 2,704
+ * bytes, and 385 bytes of frame in the deepest path this app has is worth not
+ * spending. The copy is taken before music_dir_list() runs because that call
+ * overwrites the player's own path buffer, which is what `path` points into.
+ */
+static char s_child[MUSIC_PATH_MAX];
+
+static void descend(int index)
+{
+    const char *path = music_dir_path(index);
+
+    if (!path)
+        return;
+
+    const size_t pl = strlen(path);
+
+    if (pl >= sizeof(s_child))
+    {
+        td_widget_printf(s_message, "path too long");
+        return;
+    }
+
+    memcpy(s_child, path, pl + 1);
+
+    if (music_dir_list(s_child) < 0)
+    {
+        td_widget_printf(s_message, "cannot read that folder");
+        return;
+    }
+
+    snprintf(s_cwd, sizeof(s_cwd), "%s", s_child);
+    td_widget_printf(s_message, "");
+    show_dir();
+}
+
+/* Enter or a double click: descend into a folder, play a track. */
 static void on_activate(td_widget_t *w, void *user)
 {
     (void)w;
@@ -222,19 +532,74 @@ static void on_activate(td_widget_t *w, void *user)
 
     const int sel = td_list_selected(s_list);
 
-    if (sel >= 0 && sel < music_track_count())
+    if (sel < 0 || sel >= music_dir_count())
+        return;
+
+    if (music_dir_is_folder(sel))
     {
-        if (music_play_index(sel))
-            td_widget_printf(s_message, "");
-        else
-            td_widget_printf(s_message, "cannot start the player");
-        show_status();
+        descend(sel);
+        return;
     }
+
+    if (music_play_index(sel))
+    {
+        s_play_row = sel;
+        td_widget_printf(s_message, "");
+    }
+    else
+    {
+        td_widget_printf(s_message, "cannot start the player");
+    }
+    show_status();
 }
 
 static void on_tick(td_window_t *win)
 {
     (void)win;
+
+    music_status_t st;
+
+    music_status_get(&st);
+
+    /*
+     * WHEN A TRACK ENDS, CARRY ON DOWN THE FOLDER. An album is a sequence and a
+     * wearer who started track 3 of 17 did not ask for one track; this is what
+     * "play a folder" means on every player a person has used.
+     *
+     * IT FIRES ON THE TRANSITION INTO "finished" -- state 2 seen after state 1 --
+     * so a folder whose last track ends stops there rather than looping, and
+     * pressing Stop (a transition to 0) never advances.
+     *
+     * THE TRANSITION IS THE TEST AND `running` IS NOT, which is the part worth
+     * recording: the playback task sets state 2 and closes its stream BEFORE it
+     * clears s_task, and the gap between those is long enough to cover a
+     * dump_state() file write. Testing `!st.running` as well would therefore miss
+     * the ending entirely whenever a tick landed in that gap -- the track would
+     * stop and the folder would never move on. Watching the state alone cannot
+     * miss it, because 2 is only ever left by starting another track.
+     *
+     * s_last_state is seeded when the window opens, so a track that finished
+     * while the window was closed does not start something unasked on reopening:
+     * this only acts on an ending it witnessed.
+     */
+    const bool just_finished = (st.state == 2 && s_last_state == 1);
+
+    s_last_state = st.state;
+
+    if (just_finished && s_play_row >= 0)
+    {
+        const char *playing = music_playing_path();
+        const char *here = music_dir_path(s_play_row);
+
+        if (here && playing[0] && strcmp(here, playing) == 0)
+        {
+            const int next = next_track_row(s_play_row);
+
+            if (next >= 0)
+                play_row(next);
+        }
+    }
+
     show_status();
 }
 
@@ -270,53 +635,90 @@ static void launch(void)
     if (!s_win)
         return;
 
-    /* Scan before creating widgets: the list needs its count, and an empty
-     * library should show as an empty library rather than as an error. */
-    if (!s_scanned)
+    /*
+     * FIND A ROOT ONCE, AND KEEP IT. A card pulled and re-seated is a different
+     * question (and wants a rescan); a window opened and closed is not, and
+     * re-listing the root on every open would also undo wherever the wearer had
+     * browsed to. Only the first open decides where the library is.
+     */
+    if (!s_root[0])
     {
-        for (size_t i = 0; i < sizeof(k_dirs) / sizeof(k_dirs[0]); i++)
+        for (size_t i = 0; i < sizeof(k_roots) / sizeof(k_roots[0]); i++)
         {
-            if (music_tracks_scan(k_dirs[i]) > 0)
+            if (music_dir_list(k_roots[i]) >= 0)
             {
-                s_scanned = k_dirs[i];
+                snprintf(s_root, sizeof(s_root), "%s", k_roots[i]);
                 break;
             }
         }
-        if (!s_scanned)
-            s_scanned = "";
+
+        if (!s_root[0])
+            s_root[0] = '\0';    /* no card: the window says so, and does not crash */
+        else
+            snprintf(s_cwd, sizeof(s_cwd), "%s", s_root);
+    }
+    else if (s_cwd[0])
+    {
+        /* Re-open where the wearer left off; the card may have changed under us,
+         * so a failed re-list falls back to the root rather than to an empty
+         * window with a path that is no longer there. */
+        if (music_dir_list(s_cwd) < 0)
+        {
+            snprintf(s_cwd, sizeof(s_cwd), "%s", s_root);
+            (void)music_dir_list(s_cwd);
+        }
     }
 
     /*
-     * THE LAYOUT, top to bottom. The folder line and the list are measured from
+     * THE LAYOUT, top to bottom. The path line and the list are measured from
      * the top; everything below is anchored to the bottom edge, so a resize
      * grows the list and leaves the transport where it was.
      */
-    s_folder = td_label(s_win, 0, 0, 0, "");
-    td_widget_set_color(s_folder, td_theme()->dim, TD_COLOR_DEFAULT);
-    td_widget_printf(s_folder, "%s", s_scanned);
+    s_path = td_label(s_win, 0, 0, 0, "");
+    td_widget_set_color(s_path, td_theme()->dim, TD_COLOR_DEFAULT);
 
     s_list = td_list(s_win, td_rect(0, 1, -1, -5), item_text, on_activate, NULL);
     td_scrollbar(s_win, -1, 1, -5, s_list);
-    refresh_list();
 
     s_now = td_label(s_win, 0, -4, 0, "");
     s_status = td_label(s_win, 0, -3, 0, "");
     td_widget_set_color(s_status, td_theme()->dim, TD_COLOR_DEFAULT);
 
-    /* The transport row, captions of four to five characters, each button the
-     * width the widget gives a caption (length plus five) -- the same rule
-     * TinyPhosphor uses to space its row. */
-    td_button(s_win, 0, -2, "Play", on_play, NULL);
-    td_button(s_win, 9, -2, "Stop", on_stop, NULL);
-    td_button(s_win, 18, -2, "Prev", on_prev, NULL);
-    td_button(s_win, 27, -2, "Next", on_next, NULL);
+    /*
+     * THE TRANSPORT ROW, in the order every player puts it: the way out of a
+     * folder, then back / play / forward, then stop.
+     *
+     * A BUTTON IS ITS CAPTION PLUS FOUR CELLS (widgets.c, td_button), so this row
+     * is 6 + 5 + 8 + 5 + 8 = 32 of the window's 38 cells and cannot clip at the
+     * right edge. "<" and ">" rather than "Prev" and "Next" because the words
+     * cost 8 cells each: with them the row is exactly 38, leaving nothing for a
+     * frame that takes a column, and a transport button clipped by one cell is a
+     * button a finger misses.
+     */
+    s_up = td_button(s_win, 0, -2, "Up", on_up, NULL);
+    td_button(s_win, 6, -2, "<", on_prev, NULL);
+    td_button(s_win, 11, -2, "Play", on_play, NULL);
+    td_button(s_win, 19, -2, ">", on_next, NULL);
+    td_button(s_win, 24, -2, "Stop", on_stop, NULL);
 
     s_message = td_label(s_win, 0, -1, 0, "");
     td_widget_set_color(s_message, td_theme()->dim, TD_COLOR_DEFAULT);
 
+    show_dir();
+
     /* Force the first paint to compare against nothing. */
     s_shown_index = -2;
     s_shown_state = -1;
+
+    /* Seed the ending detector with the state found on open, so a track that
+     * finished with the window shut is not treated as an ending this window saw. */
+    {
+        music_status_t st;
+
+        music_status_get(&st);
+        s_last_state = st.state;
+    }
+
     show_status();
 }
 
@@ -326,101 +728,3 @@ void music_ui_register(void)
 {
     td_app_register(&s_app);
 }
-
-/* ------------------------------------------------------------------------ */
-#ifdef MUSIC_UI_SELFTEST
-
-/*
- * DIAGNOSTIC BUILD ONLY, removed with the define in CMakeLists once answered.
- *
- * It plays and stops a run of tracks, recording PSRAM free and the failure
- * message after each one, because the operator's report was "the app stopped
- * playing after 4-5 songs with error: no amplifier". That message came from
- * sound_stream_open() failing, and there are five different ways for it to
- * fail -- so this measures rather than guesses, and PSRAM free per iteration
- * separates a leak (a number falling every time) from a state machine fault
- * (a number flat until the failure).
- *
- * It runs on the BOOT task, which is the only place allowed to touch /fs.
- */
-#include "esp_heap_caps.h"
-#include "modhost.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-
-void music_ui_selftest(void)
-{
-    FILE *f = fopen("/fs/root/musicboot.txt", "w");
-
-    if (!f)
-        return;
-
-    /* Where Music sits in the Start menu, and what follows it. Registration
-     * order is menu order, so this is the check that the port's app is at the
-     * END (next to the user's emulator entries) rather than first. */
-    int n_apps = td_app_count();
-    int music_at = -1;
-    char last[32] = "";
-
-    for (int i = 0; i < n_apps; i++)
-    {
-        const td_app_t *a = td_app_get(i);
-
-        if (a && strcmp(a->name, "Music") == 0)
-            music_at = i;
-        if (a && i == n_apps - 1)
-            snprintf(last, sizeof(last), "%s", a->name);
-    }
-    fprintf(f, "apps=%d music_at=%d last_app=[%s]\n", n_apps, music_at, last);
-
-    launch();
-    fprintf(f, "window=%d tracks=%d\n", s_win != NULL, music_track_count());
-    fflush(f);
-
-    const int k_runs = 8;
-
-    for (int i = 0; i < k_runs && i < music_track_count(); i++)
-    {
-        const size_t psram0 = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-        const size_t int0 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-        const size_t mod0_b = modhost_live_blocks();
-        const size_t mod0_s = modhost_live_bytes();
-
-        if (!music_play_index(i))
-        {
-            fprintf(f, "%d REFUSED TO START\n", i);
-            fflush(f);
-            break;
-        }
-        /* Long enough for STREAMINFO and a second of audio. */
-        for (int t = 0; t < 25; t++)
-            vTaskDelay(pdMS_TO_TICKS(100));
-
-        music_status_t st;
-
-        music_status_get(&st);
-        fprintf(f, "%d play state=%d frames=%lu err=%lu msg=[%s] mod=%u/%u\n",
-                i, st.state, (unsigned long)st.frames, (unsigned long)st.errors,
-                st.message, (unsigned)modhost_live_blocks(),
-                (unsigned)modhost_live_bytes());
-
-        music_stop();
-        for (int t = 0; t < 20; t++)
-            vTaskDelay(pdMS_TO_TICKS(100));
-
-        /* After the task has fully exited: this is where a leak shows. */
-        fprintf(f, "%d done psram %d int %d mod %d/%d\n", i,
-                (int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) - (int)psram0,
-                (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) - (int)int0,
-                (int)modhost_live_blocks() - (int)mod0_b,
-                (int)modhost_live_bytes() - (int)mod0_s);
-        fflush(f);
-    }
-
-    fprintf(f, "final psram=%u int=%u\n",
-            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-    fclose(f);
-}
-
-#endif /* MUSIC_UI_SELFTEST */
