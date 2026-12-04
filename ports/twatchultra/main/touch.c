@@ -1271,7 +1271,24 @@ bool touch_init(touch_input_fn input)
         }
     }
 
-    if (xTaskCreatePinnedToCore(poll_task, "tdtouch", 3072, NULL, 3,
+    /* 3,072 held only 768 never-touched at its worst observed point, which is
+     * 1,616 bytes under the 2,048 floor main/CMakeLists.txt states for every
+     * task -- measured on the board 2026-12-03 (core-log entry 44) and present
+     * before any of that cycle's probing. It was the one port task entry 41
+     * never sized: the rule was applied to the seven it examined, and this one
+     * was not among them.
+     *
+     * 4,608 leaves 2,304, which is the floor plus 256. The strict minimum from
+     * the high-water is used-plus-floor = 2,304 + 2,048 = 4,352; the extra 256
+     * is there because the desktop is the only personality whose figure can be
+     * read at all. In slot B this task also runs the app-touch callbacks
+     * (gb/pm/tama/maps), and slot B has no shell, so that path cannot be
+     * measured -- the callbacks themselves keep no large locals, so this is
+     * headroom for the unmeasurable half rather than a guess at it.
+     *
+     * The depth is dominated by ESP_LOG* into the mirror and by edge_press(),
+     * not by the 15-byte report buffer. */
+    if (xTaskCreatePinnedToCore(poll_task, "tdtouch", 4608, NULL, 3,
                                 &s_task, 0) != pdPASS)
     {
         s_int_pin = -1;

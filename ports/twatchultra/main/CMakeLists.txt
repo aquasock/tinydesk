@@ -114,8 +114,11 @@ endif()
 # The rule this port applies from entry 41 is 2,048 bytes free at the worst
 # observed point for any task, and 4,096 for one that runs arbitrary code.
 #
-# The port's own tasks (paint, pwrkey, bleuart, pusher, statusbar) carry their
-# sizes and their measurements at the call site.
+# The port's own tasks (paint, pwrkey, bleuart, pusher, statusbar, touch) carry
+# their sizes and their measurements at the call site. `touch` is the one that
+# showed why the sweep has to be over EVERY task and not only the ones a cycle
+# happens to look at: it sat at 768 never-touched of 3,072, under the floor,
+# while the seven above were all inside it (core-log entry 44).
 #
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     TDSH_BRIDGE_SHELL_STACK=20480
