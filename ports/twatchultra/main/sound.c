@@ -62,6 +62,7 @@
 #include "freertos/task.h"
 
 #include "power.h"
+#include "uac2.h"
 
 #define TAG "twatch-sound"
 
@@ -711,6 +712,9 @@ bool sound_play_wav(const char *path)
 
 static int16_t *s_stream;         /* PSRAM: touched once per frame, not per sample */
 static bool s_stream_open;
+/* The rate the open stream was configured for. Kept because the DAC handout
+ * below needs it per write, and the write calls do not carry one. */
+static int s_stream_rate;
 static volatile uint32_t s_stream_drops;
 
 /* ---------------------------------------------------------------- volume */
@@ -865,6 +869,7 @@ bool sound_stream_open(int rate)
 
     s_stream_drops = 0;
     s_stream_errors = 0;
+    s_stream_rate = rate;
     s_stream_open = true;
     return true;
 }
@@ -943,6 +948,42 @@ size_t sound_stream_write(const int16_t *mono, int frames)
     return got;
 }
 
+/* ------------------------------------------------- usb-c dac handout ---- */
+
+/* SHOULD THIS STREAM GO TO THE USB-C DAC INSTEAD OF THE SPEAKER?
+ *
+ * The operator's rule, stated when this was added: in OTG host mode with a DAC
+ * plugged in the speaker should fall silent and the audio should come out of
+ * the DAC; unplug it and the speaker should come back. So this is decided per
+ * write from the device's own state rather than latched at open time -- a
+ * stream that starts on the speaker and has a DAC plugged in halfway through
+ * moves over, and one that has its DAC pulled mid-song falls back.
+ *
+ * THE RATE IS THE ADMISSION TEST, and that is what keeps the emulators out of
+ * this quietly. The DAC's clock offers 8000, 16000, 32000, 44100, 48000 and
+ * 96000 (measured, USB-003). Music opens at 44100 or the file's own rate and
+ * Pokemon Mini at 44100 and the Tamagotchi at 16000, so those can be handed
+ * over; the Game Boy's 43691 and the NES's 44172 are NOT offered, so
+ * uac2_start_rate() refuses and they stay on the speaker. Routing the emulators
+ * deliberately is a separate decision -- resampling a Game Boy to 44100 is a
+ * pitch change and not a free conversion -- so this only ever lends the DAC to
+ * a stream whose rate it can actually run.
+ *
+ * CALLED FROM THE WRITER'S TASK, which is not the USB client task; USB-002
+ * records that a synchronous-looking control helper must never be called from
+ * the client task itself, and this is not. The first write of a song pays for
+ * one control transaction here and every later write is a ring push. */
+static bool dac_route(int rate)
+{
+    if (!uac2_attached())
+        return false;
+
+    if (uac2_ready() && (int)uac2_rate() == rate)
+        return true;
+
+    return uac2_start_rate((uint32_t)rate);
+}
+
 /*
  * A BLOCKING STEREO WRITE, for a player that owns its task.
  *
@@ -967,6 +1008,32 @@ size_t sound_stream_write_stereo_wait(const int16_t *stereo, int frames, uint32_
 {
     if (!s_stream_open || !s_tx || !stereo || frames <= 0)
         return 0;
+
+    /* The DAC takes the whole stream when it can run at this rate. Nothing is
+     * written to I2S while that is true, so the amplifier's DMA ring drains and
+     * the speaker goes quiet -- which is the behaviour asked for. Pulling the
+     * DAC makes the next call take the I2S path again with no state to unwind. */
+    if (dac_route(s_stream_rate))
+    {
+        int sent = 0;
+
+        while (sent < frames)
+        {
+            int chunk = frames - sent;
+
+            if (chunk > STREAM_FRAMES)
+                chunk = STREAM_FRAMES;
+
+            const int n = uac2_write_wait((const uint8_t *)(stereo + (size_t)sent * 2),
+                                          chunk * 2 * (int)sizeof(int16_t), timeout_ms);
+            if (n <= 0)
+                break;          /* the DAC's ring stopped taking samples */
+
+            sent += n / (2 * (int)sizeof(int16_t));
+        }
+
+        return (size_t)sent;
+    }
 
     int done = 0;
 
