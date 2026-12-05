@@ -60,6 +60,7 @@ typedef struct
     uint32_t frames;      /* stereo frames written to the amplifier */
     uint32_t rate;        /* Hz, as the file's STREAMINFO said; 0 before then */
     uint32_t seconds;     /* frames / rate, 0 when the rate is not known yet */
+    uint32_t duration;    /* total seconds from the file's header, 0 when unknown */
     uint32_t errors;      /* decode errors */
     uint32_t short_writes;/* amplifier writes that took fewer frames than given */
     const char *message;  /* why it stopped, or "" -- a static string */

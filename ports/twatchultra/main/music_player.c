@@ -38,6 +38,7 @@
 #include "freertos/task.h"
 #include "modhost.h"
 #include "modload.h"
+#include "music_duration.h"
 #include "sound.h"
 #include "tdsh.h"
 
@@ -121,6 +122,26 @@ static volatile uint32_t s_calls;
 /* The playlist entry being played, or -1 when a bare path was given. */
 static volatile int s_index = -1;
 static volatile int32_t s_verdict;
+
+/*
+ * THE TRACK'S TOTAL LENGTH, READ FROM THE FILE ONCE WHEN IT OPENS.
+ *
+ * The decoder cannot supply this: its state block carries rate, channels, depth
+ * and bytes consumed, and nothing about the length of the stream, and adding a
+ * field would be an ABI change reaching the blob and the module. The file states
+ * its own length, so music_duration.c reads it there instead -- for nothing, in
+ * the buffer the task already reads through.
+ *
+ * 0 means UNKNOWN, which the UI draws as no bar rather than a wrong one. A FLAC
+ * is allowed to declare zero total samples and an MP3 without a Xing tag can only
+ * be estimated, so unknown is a normal answer and not a failure.
+ *
+ * It is cleared when a track starts so a previous track's length cannot be drawn
+ * against a new one's clock, and it is NOT cleared when one ends: a finished
+ * track still has a length, and showing its bar full is what the end of a track
+ * looks like.
+ */
+static volatile uint32_t s_duration;
 /* The two figures `music` used to report from its own loop, kept because they
  * are the ones that diagnose a bad output path: a decode ERROR means the module
  * rejected the stream, a SHORT WRITE means the I2S DMA stopped taking samples
@@ -310,6 +331,27 @@ static void play_task(void *arg)
 
     /* Readable by the status command from here on; cleared before the free. */
     s_state_live = state;
+
+    /*
+     * HOW LONG THE TRACK IS, BEFORE A SAMPLE IS DECODED.
+     *
+     * The probe borrows the read buffer rather than allocating its own, and it
+     * leaves the file position arbitrary -- so the rewind below is not tidiness,
+     * it is what makes the first frame of audio reach the decoder at all.
+     *
+     * A ZERO FROM HERE IS NOT AN ERROR and is not reported as one: the bar simply
+     * does not appear, which is the honest rendering of "this file did not say".
+     */
+    s_duration = 0;
+
+    {
+        const uint32_t secs = music_duration_seconds(f, in, MODFLAC_IN_BYTES);
+
+        if (secs > 0 && secs < 24u * 3600u)      /* a track, not a corrupt read */
+            s_duration = secs;
+    }
+
+    rewind(f);
 
     size_t have = 0;
     bool started = false;
@@ -1028,6 +1070,7 @@ void music_status_get(music_status_t *out)
     out->state = s_state;
     out->index = s_index;
     out->frames = s_frames;
+    out->duration = s_duration;
 
     /*
      * THE RATE HAS TO COME FROM THE LIVE HANDLE WHILE A TRACK PLAYS.
@@ -1053,9 +1096,9 @@ void music_status_get(music_status_t *out)
             w[MODH_WORD_MAGIC] == 0x57415620U || w[MODH_WORD_MAGIC] == 0x564F5242U)
             out->rate = (uint32_t)w[MODH_WORD_RATE];
     }
-    /* Frames over rate is the elapsed time, and it is the only clock the
-     * decoder gives: FLAC header durations are not always present and a
-     * progress bar that freezes is worse than no bar. */
+    /* Frames over rate is the elapsed time. The total comes from the file's own
+     * header (s_duration), because the decoder does not report one; when it is 0
+     * the UI shows no bar rather than a bar that cannot be right. */
     out->seconds = out->rate ? out->frames / out->rate : 0;
     /* Paused is reported separately from the state, because the task is still
      * playing a stream -- see s_pause. A window that wants to know whether

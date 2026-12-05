@@ -51,7 +51,7 @@ set(TD_SRCS_COMMON
     "nfc.c" "nfc_scan.cpp" "gps.c" "nmea.c" "ts_convert.c" "power.c"
     "rtc.c" "haptic.c" "sound.c" "wav.c" "font8x16.c" "sdpaths.c"
     "gamepad.c" "statusbar.c" "usbdiag.c" "bleuart.c" "uac2.c" "usbhost.c"
-    "modload.c" "modhost.c" "music_player.c" "music_ui.c"
+    "modload.c" "modhost.c" "music_player.c" "music_ui.c" "music_duration.c"
     "memdiag.c" "imu.c" "imu_posture.c" "klio.c" "klio_store.c")
 
 #

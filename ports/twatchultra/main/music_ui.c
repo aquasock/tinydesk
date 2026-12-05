@@ -100,6 +100,7 @@ static td_window_t *s_win;
 static td_widget_t *s_list, *s_path, *s_now, *s_status, *s_message;
 static td_widget_t *s_pp;      /* the play/pause touch button */
 static td_widget_t *s_prev, *s_next;
+static td_widget_t *s_prog;    /* how far through the track, 0 when it is unknown */
 
 /*
  * THE TRANSPORT BUTTON'S TWO DRAWINGS, AND WHY THEY ARE BLOCKS.
@@ -410,7 +411,10 @@ static void show_status(void)
      * over audible music. The name comes from the path either way. */
     if (st.running)
     {
-        char line[48];
+        /* Long enough for "elapsed / total  word  rate Hz" with every field at
+         * its widest; the label on the glass clips what does not fit, which is a
+         * display concern rather than a buffer one. */
+        char line[64];
         char t[12];
 
         fmt_time(t, sizeof(t), st.seconds);
@@ -429,7 +433,19 @@ static void show_status(void)
          */
         const char *what = st.state != 1 ? "stopping" : (st.paused ? "paused" : "playing");
 
-        if (st.rate)
+        if (st.duration)
+        {
+            char total[12];
+
+            fmt_time(total, sizeof(total), st.duration);
+
+            if (st.rate)
+                snprintf(line, sizeof(line), "%s / %s  %s  %lu Hz", t, total, what,
+                         (unsigned long)st.rate);
+            else
+                snprintf(line, sizeof(line), "%s / %s  %s", t, total, what);
+        }
+        else if (st.rate)
             snprintf(line, sizeof(line), "%s  %s  %lu Hz", t, what, (unsigned long)st.rate);
         else
             snprintf(line, sizeof(line), "%s  %s", t, what);
@@ -455,6 +471,42 @@ static void show_status(void)
     }
 
     const uint32_t secs = st.seconds;
+
+    /*
+     * THE PROGRESS BAR, FED FROM THE SAME TWO NUMBERS AS THE CLOCK.
+     *
+     * Frames over (duration x rate) rather than elapsed seconds over duration,
+     * because seconds are already rounded down: a bar stepped from whole seconds
+     * would sit still for a second and then jump, and on a 38-cell bar that is
+     * most of a cell at a time.
+     *
+     * IT IS HIDDEN IN THREE CASES AND ALL THREE ARE DELIBERATE. No duration --
+     * the file did not say. No rate -- the decoder has not parsed its header yet,
+     * which lasts a few hundred milliseconds at the start of a track. And IDLE
+     * after a track has ended by an explicit stop, because the length of the last
+     * track is not a fact about nothing playing. A FINISHED track keeps its bar
+     * full, which is what the end of a track should look like.
+     */
+    if (s_prog)
+    {
+        const bool live = st.running || st.state == 2 || st.state == 3;
+
+        if (st.duration && st.rate && live)
+        {
+            const uint64_t whole = (uint64_t)st.duration * st.rate;
+            uint32_t pct = whole ? (uint32_t)(((uint64_t)st.frames * 100u) / whole) : 0;
+
+            if (pct > 100)
+                pct = 100;
+
+            td_progress_set(s_prog, (int)pct);
+            td_widget_set_visible(s_prog, true);
+        }
+        else
+        {
+            td_widget_set_visible(s_prog, false);
+        }
+    }
 
     if (st.state != s_shown_state || st.index != s_shown_index ||
         st.running != s_shown_running || secs != s_shown_seconds ||
@@ -1107,6 +1159,31 @@ static void launch(void)
          * as fixed-size (see above); this refuses rather than overlapping.
          */
         const int vol_y = by + PP_ROWS + 1;
+        const int prog_y = by + PP_ROWS;
+
+        /*
+         * THE PROGRESS BAR, DIRECTLY UNDER THE BAND AND ABOVE THE VOLUME.
+         *
+         * It is the band's own row-count that places it, so the three controls
+         * and the two bars read as one stack attached to the transport rather
+         * than as four things that happen to be near each other.
+         *
+         * IT SHOWS NOTHING UNTIL THERE IS SOMETHING TRUE TO SHOW. The widget is
+         * created hidden and is raised by show_status() only when the track's
+         * own header gave a length; a bar drawn at zero for a file that cannot
+         * say how long it is would read as "stuck at the start", which is a
+         * worse lie than an absent bar.
+         *
+         * THIS CYCLE ONLY DISPLAYS. Making it seek is a later cycle and would
+         * replace td_progress with something focusable; keeping it a progress
+         * bar now is what stops the drawing from promising a control that does
+         * not answer yet.
+         */
+        if (prog_y < vol_y && prog_y <= band_bottom)
+        {
+            s_prog = td_progress(s_win, 0, prog_y, 0);
+            td_widget_set_visible(s_prog, false);
+        }
 
         if (vol_y <= band_bottom)
         {

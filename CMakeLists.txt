@@ -609,12 +609,21 @@ if(TD_BUILD_TESTS)
     set_target_properties(test_wav PROPERTIES C_STANDARD 11)
     target_compile_options(test_wav PRIVATE ${TD_WARNINGS})
     add_test(NAME test_wav COMMAND test_wav)
+    add_executable(test_music_duration tests/test_music_duration.c)
+    target_include_directories(test_music_duration PRIVATE tests ports/twatchultra/main)
+    target_link_libraries(test_music_duration PRIVATE tinydesk_core)
+    set_target_properties(test_music_duration PROPERTIES C_STANDARD 11)
+    target_compile_options(test_music_duration PRIVATE ${TD_WARNINGS})
+    add_test(NAME test_music_duration COMMAND test_music_duration)
     # These two tests #include the port's .c file, so CMake does not otherwise
     # know that editing it should rebuild them -- ninja reports "no work to do"
     # and the test runs against the previous compile. That is the difference
     # between a test that checks the code and one that checks a memory of it,
     # and it was found by a negative control that silently did nothing.
     set_property(SOURCE tests/test_wav.c APPEND PROPERTY OBJECT_DEPENDS
+                 ${CMAKE_CURRENT_SOURCE_DIR}/ports/twatchultra/main/wav.c)
+    set_property(SOURCE tests/test_music_duration.c APPEND PROPERTY OBJECT_DEPENDS
+                 ${CMAKE_CURRENT_SOURCE_DIR}/ports/twatchultra/main/music_duration.c
                  ${CMAKE_CURRENT_SOURCE_DIR}/ports/twatchultra/main/wav.c)
     set_property(SOURCE tests/test_ts_convert.c APPEND PROPERTY OBJECT_DEPENDS
                  ${CMAKE_CURRENT_SOURCE_DIR}/ports/twatchultra/main/ts_convert.c)
