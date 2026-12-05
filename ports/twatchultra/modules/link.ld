@@ -45,6 +45,29 @@ SECTIONS
     {
         *(.rodata .rodata.*)
         *(.literal .literal.*)
+
+        /*
+         * .data GOES HERE TOO, WHICH IS A DELIBERATE CONCESSION TO ONE VENDORED
+         * FILE RATHER THAN A RULE.
+         *
+         * A module executes from read-only flash and has no loader, so
+         * initialised writable data cannot exist and the /DISCARD/ below says
+         * so. stb_vorbis, however, declares five tiny lookup tables without
+         * `const` -- log2_4[16], the "vorbis" signature, the Ogg capture
+         * pattern, range_list[4] and channel_selector[3][2], about 40 bytes
+         * together -- and the default /DISCARD/ turns them into a link error
+         * ("defined in discarded section .data").
+         *
+         * They are READ-ONLY IN PRACTICE and that was checked rather than
+         * assumed: nothing in the file assigns to any of them. Putting them in
+         * the read-only window therefore needs no new capability from the
+         * module and changes nothing for the FLAC, MP3 or WAV code, which have
+         * no .data at all.
+         *
+         * A future vendor file that genuinely needs writable initialised data
+         * would still fail here, which is correct -- it could not work.
+         */
+        *(.data .data.*)
     }
 
     /* .text stays in the instruction window, which is what `modules` maps. */

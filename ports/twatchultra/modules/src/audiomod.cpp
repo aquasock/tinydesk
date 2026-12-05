@@ -1,5 +1,6 @@
 /*
- * audiomod.cpp - the audio decoders as ONE loadable module: FLAC, MP3, WAV.
+ * audiomod.cpp - the audio decoders as ONE loadable module: FLAC, MP3, WAV,
+ * Ogg Vorbis.
  *
  * THE POINT. micro-flac costs 31.7 KB inline in the app, where 24 KB of headroom
  * remained, and an MP3 decoder would cost more than either. As a module they run
@@ -126,15 +127,26 @@ typedef struct
     uint8_t pad[2];
     uint8_t fmt[26];            /* WAV: the fmt chunk's first bytes, captured
                                  * verbatim and decoded when complete */
+    /*
+     * VORBIS ONLY. stb_vorbis heap-allocates its own decoder struct -- about
+     * 2 KB plus the codebook tables -- so unlike the other three nothing is
+     * placement-new'd after this handle; the pointer is kept here. The extra
+     * word of padding keeps the total 8-byte aligned, which the FLAC path
+     * requires of the boundary where its decoder object begins.
+     */
+    void *dec;
+    uint32_t dec_pad;
 } audio_handle_t;
 
-_Static_assert(sizeof(audio_handle_t) == 80, "handle must keep 8-byte alignment for the decoders");
+_Static_assert(sizeof(audio_handle_t) == 88, "handle must keep 8-byte alignment for the decoders");
 
 #define FLAC_HANDLE_MAGIC   0x464C4143U     /* "FLAC" */
 #define MP3_HANDLE_MAGIC    0x4D503320U     /* "MP3 " */
 #define WAV_HANDLE_MAGIC    0x57415620U     /* "WAV " */
+#define VORBIS_HANDLE_MAGIC 0x564F5242U     /* "VORB" */
 
-enum { AUDIO_FMT_NONE = 0, AUDIO_FMT_FLAC = 1, AUDIO_FMT_MP3 = 2, AUDIO_FMT_WAV = 3 };
+enum { AUDIO_FMT_NONE = 0, AUDIO_FMT_FLAC = 1, AUDIO_FMT_MP3 = 2, AUDIO_FMT_WAV = 3,
+       AUDIO_FMT_VORBIS = 4 };
 
 static inline void *decoder_at(audio_handle_t *h)
 {
@@ -163,6 +175,14 @@ static uint32_t sniff_format(const uint8_t *in, size_t n)
 
     if (n >= 3 && in[0] == 'I' && in[1] == 'D' && in[2] == '3')
         return AUDIO_FMT_MP3;
+
+    /* Ogg's capture pattern. It is the whole container test: an Ogg stream that
+     * is not Vorbis (Theora, Opus, FLAC-in-Ogg) begins the same way, and
+     * stb_vorbis itself rejects it when the first packets do not parse as
+     * Vorbis -- which is the right place for that decision, since the module
+     * cannot know what a later page holds from four bytes. */
+    if (n >= 4 && in[0] == 'O' && in[1] == 'g' && in[2] == 'g' && in[3] == 'S')
+        return AUDIO_FMT_VORBIS;
 
     /* RIFF....WAVE. The four bytes BETWEEN them are the RIFF size, so the test
      * is two four-byte strings with a gap -- which is also why the WAV branch
@@ -328,6 +348,194 @@ static int32_t mp3_frame(audio_handle_t *fh, modcall_t *call, size_t *consumed,
     }
 
     *samples = n_out;
+    return MODCALL_OK;
+}
+
+/* -------------------------------------------------------------- VORBIS */
+
+/*
+ * stb_vorbis's interface, DECLARED HERE RATHER THAN INCLUDED.
+ *
+ * audiomod.cpp cannot include stb_vorbis.c -- that file is the implementation
+ * and lives in its own translation unit -- and upstream ships no separate
+ * header, so the five entry points this file uses are declared directly. They
+ * are copied from the vendored file, which is unmodified and whose version is
+ * recorded in src/stb_vorbis.vendored.md.
+ *
+ * stb_vorbis_info IS A STRUCT RETURNED BY VALUE, WHICH MAKES ITS LAYOUT A
+ * CONTRACT BETWEEN TWO TRANSLATION UNITS. That is the one risky declaration
+ * here, so it is not trusted on faith: after opening a stream the rate and
+ * channel count are CHECKED for sanity before use (see vorbis_decode), and a
+ * mismatch -- a rate outside what the I2S clock can divide, a channel count
+ * that is not 1 or 2 -- is refused rather than used. A wrong layout produces
+ * absurd values and is caught; it cannot quietly decode at the wrong rate.
+ */
+extern "C" {
+
+typedef struct stb_vorbis stb_vorbis;
+
+typedef struct
+{
+    char *alloc_buffer;
+    int alloc_buffer_length_in_bytes;
+} stb_vorbis_alloc_t;
+
+typedef struct
+{
+    unsigned int sample_rate;
+    int channels;
+    unsigned int setup_memory_required;
+    unsigned int setup_temp_memory_required;
+    unsigned int temp_memory_required;
+    unsigned int max_frame_size;
+} stb_vorbis_info;
+
+stb_vorbis *stb_vorbis_open_pushdata(const unsigned char *datablock,
+                                     int datablock_length_in_bytes,
+                                     int *datablock_memory_consumed_in_bytes,
+                                     int *error,
+                                     const stb_vorbis_alloc_t *alloc_buffer);
+int stb_vorbis_decode_frame_pushdata(stb_vorbis *f, const unsigned char *datablock,
+                                     int datablock_length_in_bytes, int *channels,
+                                     float ***output, int *samples);
+void stb_vorbis_close(stb_vorbis *f);
+stb_vorbis_info stb_vorbis_get_info(stb_vorbis *f);
+
+}
+
+/* VORBIS_need_more_data, from the vendored file's STBVorbisError. Only this one
+ * is needed: every other code is a reason to report a decode error. */
+#define VORBIS_NEED_MORE_DATA 1
+
+/*
+ * ONE VORBIS FRAME, NORMALISED LIKE EVERY OTHER FORMAT.
+ *
+ * stb_vorbis decodes to float**, one array per channel, in the range -1..1.
+ * Everything else in this module produces int32 left-justified stereo, so the
+ * conversion happens here and the player stays ignorant of formats.
+ *
+ * MONO IS DUPLICATED, for the reason set out at the MP3 path: the player's
+ * write loop assumes stereo, and a mono stream reaching it plays at half speed
+ * and garbled.
+ *
+ * The clamp is not decoration. A Vorbis stream can decode slightly beyond unity
+ * -- the spec does not forbid it and real encoders produce it on transients --
+ * and an unclamped cast would wrap a loud passage into silence or a click.
+ */
+static int32_t flt_to_i32(float x)
+{
+    float s = x * 32767.0f;
+
+    if (s > 32767.0f)
+        s = 32767.0f;
+    if (s < -32768.0f)
+        s = -32768.0f;
+
+    return (int32_t)s << 16;
+}
+
+static int32_t vorbis_frame(audio_handle_t *fh, modcall_t *call, size_t *consumed,
+                            size_t *samples)
+{
+    stb_vorbis *v = (stb_vorbis *)fh->dec;
+
+    *samples = 0;
+
+    /*
+     * THE OPEN IS RETRIED UNTIL THE HEADER IS COMPLETE, and that is the
+     * pushdata API's contract rather than a workaround: stb_vorbis needs the
+     * whole identification/setup/codebook set before it can return a decoder,
+     * and it reports "need more data" by refusing to open. The caller keeps the
+     * unconsumed bytes at the front of its window and appends, so each retry
+     * sees a longer block from the same start -- which is exactly what the API
+     * documents.
+     */
+    if (!v)
+    {
+        int used = 0;
+        int err = 0;
+
+        v = stb_vorbis_open_pushdata(call->in, (int)call->in_len, &used, &err, nullptr);
+
+        *consumed = (size_t)used;
+
+        if (!v)
+        {
+            if (err == VORBIS_NEED_MORE_DATA)
+                return MODCALL_NEED_INPUT;
+            fh->last_result = err;
+            return MODCALL_ERROR;
+        }
+
+        fh->dec = v;
+
+        const stb_vorbis_info info = stb_vorbis_get_info(v);
+
+        /* THE SANITY CHECK DESCRIBED ABOVE: a struct layout that disagreed with
+         * the vendored file would land here as nonsense, and nonsense is
+         * refused rather than played. */
+        if (info.sample_rate < 8000 || info.sample_rate > 96000 ||
+            info.channels < 1 || info.channels > 2)
+        {
+            fh->last_result = -1;
+            return MODCALL_ERROR;
+        }
+
+        fh->rate = (int32_t)info.sample_rate;
+        fh->channels = (int32_t)info.channels;
+        fh->bits = 16;              /* what a normalised float becomes here */
+        fh->ready = 1;
+
+        /* The open call may also have consumed the first packets; the report
+         * above already says how many. If none, the caller reads more. */
+        return used ? MODCALL_OK : MODCALL_NEED_INPUT;
+    }
+
+    int channels = 0;
+    float **out = nullptr;
+    int n = 0;
+
+    const int used = stb_vorbis_decode_frame_pushdata(v, call->in, (int)call->in_len,
+                                                      &channels, &out, &n);
+
+    *consumed = (size_t)used;
+
+    if (used == 0)
+        return MODCALL_NEED_INPUT;
+
+    if (n <= 0 || !out)
+        return MODCALL_OK;          /* resyncing or the discarded first frame */
+
+    if (channels < 1 || channels > 2)
+        return MODCALL_ERROR;
+
+    const size_t frames = (size_t)n;
+
+    if (frames * 2 > call->pcm_capacity || !call->pcm)
+        return MODCALL_ERROR;
+
+    int32_t *dst = call->pcm;
+
+    if (channels == 1)
+    {
+        for (size_t i = 0; i < frames; i++)
+        {
+            const int32_t s = flt_to_i32(out[0][i]);
+
+            dst[i * 2] = s;
+            dst[i * 2 + 1] = s;
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < frames; i++)
+        {
+            dst[i * 2] = flt_to_i32(out[0][i]);
+            dst[i * 2 + 1] = flt_to_i32(out[1][i]);
+        }
+    }
+
+    *samples = frames * 2;
     return MODCALL_OK;
 }
 
@@ -630,6 +838,19 @@ extern "C" int32_t mod_entry(modcall_t *call)
         if (fh->magic == FLAC_HANDLE_MAGIC)
             ((micro_flac::FLACDecoder *)decoder_at(fh))->~FLACDecoder();
 
+        /*
+         * VORBIS OWNS ITS WHOLE TREE, so its teardown is the only one that
+         * actually frees: stb_vorbis allocates the decoder struct and every
+         * codebook through the host table, and stb_vorbis_close() returns all
+         * of it. Without this a stream would leak 160 to 215 KiB of PSRAM per
+         * track -- the same shape as the 41 KB-per-track leak entry 52 records
+         * for micro-flac, but an order of magnitude larger.
+         */
+        if (fh->magic == VORBIS_HANDLE_MAGIC && fh->dec)
+            stb_vorbis_close((stb_vorbis *)fh->dec);
+
+        fh->dec = nullptr;
+
         fh->magic = 0;
         fh->ready = 0;
         fh->format = AUDIO_FMT_NONE;
@@ -647,7 +868,7 @@ extern "C" int32_t mod_entry(modcall_t *call)
      * broken file rather than like an unsupported one.
      */
     if (fh->magic != FLAC_HANDLE_MAGIC && fh->magic != MP3_HANDLE_MAGIC &&
-        fh->magic != WAV_HANDLE_MAGIC)
+        fh->magic != WAV_HANDLE_MAGIC && fh->magic != VORBIS_HANDLE_MAGIC)
     {
         fh->format = sniff_format(call->in, call->in_len);
 
@@ -672,6 +893,16 @@ extern "C" int32_t mod_entry(modcall_t *call)
                 call->in[2] == '3')
                 fh->skip = id3_total(call->in, call->in_len);
         }
+        else if (fh->format == AUDIO_FMT_VORBIS)
+        {
+            /* NOTHING IS BUILT YET: stb_vorbis cannot open until it has the
+             * whole header set, and this call may not have it. vorbis_frame()
+             * retries the open on each call and sets `dec` when it succeeds, so
+             * the sniffer only has to mark which decoder this is. */
+            fh->magic = VORBIS_HANDLE_MAGIC;
+            fh->ready = 0;
+            fh->dec = nullptr;
+        }
         else if (fh->format == AUDIO_FMT_WAV)
         {
             /* No decoder object: the parser's state IS the handle. Everything it
@@ -689,6 +920,24 @@ extern "C" int32_t mod_entry(modcall_t *call)
             fh->format = AUDIO_FMT_NONE;
             return MODCALL_ERROR;
         }
+    }
+
+    /* -------------------------------------------------------- VORBIS */
+    if (fh->magic == VORBIS_HANDLE_MAGIC)
+    {
+        size_t consumed = 0, samples = 0;
+
+        const int32_t r = vorbis_frame(fh, call, &consumed, &samples);
+
+        fh->last_result = r;
+        fh->last_consumed = consumed;
+
+        if (call->consumed)
+            *call->consumed = consumed;
+        if (call->pcm_samples)
+            *call->pcm_samples = samples;
+
+        return r;
     }
 
     /* ----------------------------------------------------------- WAV */

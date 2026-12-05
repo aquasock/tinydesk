@@ -596,7 +596,8 @@ static char s_dir[MUSIC_PATH_MAX];
  *
  * THIS IS THE ONE PLACE A FORMAT IS ADMITTED, and it is the list of what the
  * module in the `modules` partition can decode: FLAC through micro-flac, MP3
- * through minimp3, and WAV through the module's own RIFF parser. A format added
+ * through minimp3, WAV through the module's own RIFF parser, and Ogg Vorbis
+ * through the vendored stb_vorbis. A format added
  * to the module is added here and nowhere else -- the browser, the player and
  * the shell all go through this test.
  *
@@ -615,6 +616,12 @@ static bool name_is_audio(const char *name)
     if (n > 4 && strcasecmp(name + n - 4, ".mp3") == 0)
         return true;
     if (n > 4 && strcasecmp(name + n - 4, ".wav") == 0)
+        return true;
+    if (n > 4 && strcasecmp(name + n - 4, ".ogg") == 0)
+        return true;
+    /* .oga is the same container with the audio-only extension, which some
+     * tools write; the sniffer cannot tell them apart and does not need to. */
+    if (n > 4 && strcasecmp(name + n - 4, ".oga") == 0)
         return true;
     return false;
 }
@@ -883,13 +890,13 @@ void music_status_get(music_status_t *out)
     {
         const uint32_t *w = (const uint32_t *)s_state_live;
 
-        /* The handle's magic says which decoder built it, and ALL THREE are
+        /* The handle's magic says which decoder built it, and ALL FOUR are
          * trusted for the rate: 0x464C4143 "FLAC" (micro-flac), 0x4D503320
-         * "MP3 " (minimp3), 0x57415620 "WAV " (the RIFF parser). A block that
-         * is being constructed has none of them yet, and its other words are
-         * garbage. */
+         * "MP3 " (minimp3), 0x57415620 "WAV " (the RIFF parser) and 0x564F5242
+         * "VORB" (stb_vorbis). A block that is being constructed has none of
+         * them yet, and its other words are garbage. */
         if (w[MODH_WORD_MAGIC] == 0x464C4143U || w[MODH_WORD_MAGIC] == 0x4D503320U ||
-            w[MODH_WORD_MAGIC] == 0x57415620U)
+            w[MODH_WORD_MAGIC] == 0x57415620U || w[MODH_WORD_MAGIC] == 0x564F5242U)
             out->rate = (uint32_t)w[MODH_WORD_RATE];
     }
     /* Frames over rate is the elapsed time, and it is the only clock the

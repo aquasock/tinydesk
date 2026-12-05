@@ -160,6 +160,9 @@ static const char *item_text(td_widget_t *w, int index, int *fg, void *user)
             snprintf(s_row, sizeof(s_row), "%.*s", (int)(n - 4), name);
         else if (n > 4 && strcasecmp(name + n - 4, ".wav") == 0)
             snprintf(s_row, sizeof(s_row), "%.*s", (int)(n - 4), name);
+        else if (n > 4 && (strcasecmp(name + n - 4, ".ogg") == 0 ||
+                           strcasecmp(name + n - 4, ".oga") == 0))
+            snprintf(s_row, sizeof(s_row), "%.*s", (int)(n - 4), name);
         else
             snprintf(s_row, sizeof(s_row), "%s", name);
 

@@ -67,11 +67,115 @@ typedef struct
     /* Logging, so a module can report a problem instead of failing silently. */
     void (*log)(int level, const char *msg);
 
-    /* The table stays 4-byte aligned and pointer-sized throughout; a tail of
-     * reserved slots means adding a function later does not move any existing
-     * one. */
-    void *reserved[4];
+    /*
+     * REALLOC, taken from the reserved tail rather than appended.
+     *
+     * It arrived with stb_vorbis, which grows its sample buffer with
+     * `realloc`. TAKING A RESERVED SLOT IS WHY THE TAIL EXISTS: the struct's
+     * size and the offset of every earlier member are unchanged, so the FLAC
+     * and MP3 blobs already in the field keep working and MODHOST_ABI_VERSION
+     * does not move. A blob that does not read this slot cannot be affected by
+     * it; one that does is refused by the version check if the struct ever does
+     * change.
+     *
+     * It prefers PSRAM for the same reason malloc_prefer_psram does -- a Vorbis
+     * codebook set is 160 to 215 KiB and this board's internal pool is about
+     * 76 KiB -- and reallocating a block that came from PSRAM back into
+     * internal RAM would defeat that, so the caps are stated explicitly.
+     */
+    void *(*realloc)(void *p, size_t bytes);
+
+    /*
+     * THE MATH LIBRARY, REACHED THROUGH THE TABLE RATHER THAN LINKED IN.
+     *
+     * stb_vorbis needs sin, cos, pow, floor, log, exp and ldexp. The obvious
+     * move -- link the blob against libm -- DOES NOT WORK HERE, and the reason
+     * is worth recording because it looks like a linker bug: newlib's libm.a was
+     * compiled WITHOUT -mtext-section-literals, so each function keeps its
+     * constants in a separate .literal section. Our linker script sends
+     * .literal to the DATA window at 0x3cca0000 while the code runs from the
+     * INSTRUCTION window at 0x42aa0000, and an `l32r` cannot reach 1.6 GB. The
+     * link fails with "dangerous relocation: l32r: literal target out of range"
+     * all over newlib's math sources.
+     *
+     * Putting the literals in the instruction window instead is not an option:
+     * that window is mapped as INSTRUCTIONS and a data read from it faults
+     * (exccause 3), which is why .rodata lives in the other partition at all.
+     *
+     * So the firmware, which links libm perfectly well as part of the app,
+     * publishes it here. One pointer to an array of function pointers, indexed
+     * by modhost_math_t, keeps the table's growth to a single slot.
+     */
+    const void *const *math;
+
+    /*
+     * libgcc's SOFT-FLOAT AND 64-BIT CONVERSION ROUTINES, for the same reason
+     * the math library is here rather than linked in: libgcc's double routines
+     * keep their constants in .literal sections that the linker has to place
+     * out of l32r's reach of the module's code window.
+     *
+     * THESE ARE REACHED ONLY BY stb_vorbis's SEEK PATH, which this module never
+     * calls -- the module decodes forward with the pushdata API and has no seek
+     * at all. The linker still needs the symbols because the seek functions are
+     * exported, so they are satisfied here rather than deleting working code
+     * from a vendored file.
+     *
+     * The signatures are the compiler's own; both sides are built by the same
+     * toolchain, so a forwarder that passes straight through is ABI-correct.
+     */
+    const void *const *libgcc;
+
+    /* The table stays 4-byte aligned and pointer-sized throughout; the last
+     * slot means adding a function later still does not move any existing one. */
+    void *reserved[1];
 } modhost_t;
+
+/* Indexes into the libgcc table. Only the shapes stb_vorbis's seek path uses. */
+enum
+{
+    MODHOST_GCC_ADDD = 0,
+    MODHOST_GCC_SUBD,
+    MODHOST_GCC_MULD,
+    MODHOST_GCC_DIVD,
+    MODHOST_GCC_GED,
+    MODHOST_GCC_GTD,
+    MODHOST_GCC_LTD,
+    MODHOST_GCC_FIXDFDI,
+    MODHOST_GCC_FLOATDIDF,
+    MODHOST_GCC_EXTENDSFDF2,
+    MODHOST_GCC_TRUNCDSF2,
+    MODHOST_GCC_N
+};
+
+/*
+ * Indexes into the math table above. Double precision, matching C's prototypes,
+ * because that is what stb_vorbis's calls promote to.
+ */
+enum
+{
+    MODHOST_MATH_SIN = 0,
+    MODHOST_MATH_COS,
+    MODHOST_MATH_POW,
+    MODHOST_MATH_FLOOR,
+    MODHOST_MATH_LOG,
+    MODHOST_MATH_EXP,
+    MODHOST_MATH_LDEXP,
+    /* SINGLE PRECISION, and these are the ones that matter. The ESP32-S3's FPU
+     * is single-precision only: every double operation in a blob becomes a
+     * libgcc soft-float call, and libgcc's double routines carry their constants
+     * in .literal sections the linker cannot place within l32r's reach of code
+     * at 0x42aa0000. The float variants compile to hardware instructions and
+     * need nothing from libgcc at all, which is why the Vorbis decoder is built
+     * against these. */
+    MODHOST_MATH_SINF,
+    MODHOST_MATH_COSF,
+    MODHOST_MATH_POWF,
+    MODHOST_MATH_FLOORF,
+    MODHOST_MATH_LOGF,
+    MODHOST_MATH_EXPF,
+    MODHOST_MATH_LDEXPF,
+    MODHOST_MATH_N
+};
 
 /*
  * The entry point of a module. Deliberately narrow: a blob that decodes audio

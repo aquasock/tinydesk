@@ -86,7 +86,7 @@ BIN     := $(BUILD)/modtest.bin
 # Flags common to C and C++, and the C++-only ones kept apart: gcc rejects
 # -std=gnu++17, -fno-rtti and -fno-threadsafe-statics on C input.
 CFLAGS := -mlongcalls -mtext-section-literals -fno-builtin -fno-pic \
-          -Os -Wall -Wextra -Werror \
+          -Os -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
           -include $(MODADDR_H) \
           -I$(MAIN)
 
@@ -97,6 +97,7 @@ FLAC_CXXFLAGS := $(FLAC_CFLAGS) -fno-exceptions -fno-rtti -fno-threadsafe-static
                  -include $(MODULES)/src/flacmalloc.h
 
 LDFLAGS := -nostdlib -T $(MODULES)/link.ld -Wl,--build-id=none \
+           -Wl,--gc-sections \
            -Wl,--defsym=MODTEXT_AT=$(MODTEXT_AT) -Wl,--defsym=MODBSS_AT=$(MODBSS_AT) \
            -Wl,--defsym=MODDATA_AT=$(MODDATA_AT) \
            -Wl,-Map=$(BUILD)/mod.map
@@ -136,6 +137,13 @@ $(BUILD)/flacmod.o: $(MODULES)/src/audiomod.cpp $(MODADDR_H) | $(BUILD)
 $(BUILD)/mp3_impl.o: $(MODULES)/src/mp3_impl.c $(MODULES)/src/minimp3.h $(MODADDR_H) | $(BUILD)
 	$(CC) $(FLAC_CFLAGS) -c $< -o $@
 
+# stb_vorbis, in its own unit (see src/vorbis_impl.c, which renames the decoder's
+# malloc/realloc/free so they reach the host table's PSRAM-preferring versions).
+# No -Werror: this is vendored upstream code and its warnings are not ours to
+# fix -- silencing them in the build is honest, editing the file would not be.
+$(BUILD)/vorbis_impl.o: $(MODULES)/src/vorbis_impl.c $(MODULES)/src/stb_vorbis.c $(MODADDR_H) | $(BUILD)
+	$(CC) $(FLAC_CFLAGS) -Wno-unused-but-set-variable -Wno-unused-variable -c $< -o $@
+
 $(BUILD)/flac_%.o: $(MF)/src/%.cpp $(MODADDR_H) | $(BUILD)
 	$(CXX) $(FLAC_CXXFLAGS) -c $< -o $@
 
@@ -154,6 +162,7 @@ $(BUILD)/lpc64.o: $(MF)/src/xtensa/lpc_64_xtensa.S | $(BUILD)
 # ships the blob linked for the OLD address. That is the same class of stale-
 # address failure the generated header was built to prevent, one layer down.
 $(BUILD)/flac.bin: $(BUILD)/flacmod.o $(BUILD)/modshim.o $(BUILD)/mp3_impl.o \
+                   $(BUILD)/vorbis_impl.o \
                    $(patsubst $(MF)/src/%.cpp,$(BUILD)/flac_%.o,$(FLAC_SRC)) \
                    $(BUILD)/lpc32.o $(BUILD)/lpc64.o $(MODULES)/link.ld \
                    $(MODULES)/moddata.at
