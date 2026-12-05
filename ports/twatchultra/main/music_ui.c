@@ -17,10 +17,19 @@
  * one folder however large the library is.
  *
  * THE KEYS ARE THE PICKER'S, BECAUSE THEY ARE THE SAME PROBLEM. Enter on a
- * folder descends, Enter on a track plays, and a bar climbs out. That bar is
- * BLANK AND INERT AT THE ROOT rather than a press that does nothing: a control
- * that is drawn and dead is the label/duty disagreement this port has removed
- * six times (entries 15, 17, 23, 26, 31, 34).
+ * folder descends, Enter on a track plays, and the folder is left by the row
+ * above it. Enter does not have to know which: it acts on whatever row is
+ * highlighted, and the highlight is the whole idiom.
+ *
+ * THE WAY OUT IS A ROW, NOT A BUTTON. The first row of every listing below the
+ * library root is "../", which is what a file manager has done for forty years
+ * and therefore what a finger already reaches for. It replaced a transport
+ * button, which is where this window had put it -- and that button was the
+ * weaker of the two in both directions: it sat below the list rather than
+ * against the tree it climbs, and at the root it had to disappear to avoid
+ * being a control that is drawn and dead. A row that is simply absent at the
+ * root needs no explanation and no special case, because there is nowhere for
+ * it to be.
  *
  * IT IS A VIEW ONTO music_player, NEVER A SECOND PLAYER. Playback lives in one
  * task that owns the amplifier; this window calls music_play_index() and reads
@@ -82,7 +91,7 @@ static const char *const k_roots[] = {
 };
 
 static td_window_t *s_win;
-static td_widget_t *s_list, *s_path, *s_up, *s_now, *s_status, *s_message;
+static td_widget_t *s_list, *s_path, *s_now, *s_status, *s_message;
 
 /* The root that was found, and the directory the list is showing. Both are ""
  * before the first scan, and s_root == s_cwd means "at the top". */
@@ -120,6 +129,52 @@ static bool at_root(void)
     return s_root[0] && strcmp(s_cwd, s_root) == 0;
 }
 
+/*
+ * THE LIST INDEX IS NOT THE DIRECTORY INDEX, AND ONE ROW IS THE WHOLE REASON.
+ *
+ * Below the library root the list carries a "../" row at position 0 that the
+ * directory does not have. Everything the widget knows -- which row is selected,
+ * how many rows there are, which row is highlighted as playing -- is therefore
+ * in LIST space, while everything music_player knows is in DIRECTORY space, and
+ * these four functions are the only place the two meet.
+ *
+ * THE ALTERNATIVE WAS TO TEACH music_player A FAKE ENTRY, and it is the wrong
+ * shape: the directory module would then answer questions about a folder entry
+ * that is not on the card, its count would disagree with what a listing scan
+ * finds, and every future caller of music_dir_* would have to know which
+ * convention it was in. The virtual row belongs to the window that draws it.
+ *
+ * `row_to_dir()` RETURNS -1 FOR THE PARENT ROW and every music_dir_* accessor
+ * treats an out-of-range index as absent -- name "", path NULL, is_folder
+ * false -- so the parent row is inert by construction in every path that was
+ * not written for it. That is why these helpers can be dropped into the
+ * existing code without each call site growing a guard.
+ */
+static bool has_parent(void)
+{
+    return s_cwd[0] && !at_root();
+}
+
+static int list_count(void)
+{
+    return music_dir_count() + (has_parent() ? 1 : 0);
+}
+
+static bool row_is_parent(int row)
+{
+    return row == 0 && has_parent();
+}
+
+static int row_to_dir(int row)
+{
+    return has_parent() ? row - 1 : row;
+}
+
+static int dir_to_row(int dir)
+{
+    return has_parent() ? dir + 1 : dir;
+}
+
 /* The path line's own shaping rule lives in music_player.h, because it is the
  * one piece of this window with edges worth a host test (see music_path_line). */
 #define PATH_LINE_MAX (WIN_W)
@@ -148,13 +203,27 @@ static const char *item_text(td_widget_t *w, int index, int *fg, void *user)
 
     s_row[0] = '\0';
 
-    const char *name = music_dir_name(index);
-    const char *path = music_dir_path(index);
+    /*
+     * THE PARENT ROW IS DRAWN HERE RATHER THAN STORED ANYWHERE, because it is
+     * not a file: there is no name on the card to read and no path to compose.
+     * No trailing slash -- the slash on a folder row means "this is something
+     * to descend into", and "../" already carries its own punctuation; two would
+     * read as a folder whose name ends in a dot.
+     */
+    if (row_is_parent(index))
+    {
+        snprintf(s_row, sizeof(s_row), "../");
+        return s_row;
+    }
+
+    const int dir = row_to_dir(index);
+    const char *name = music_dir_name(dir);
+    const char *path = music_dir_path(dir);
 
     if (!name || !name[0] || !path)
         return "";
 
-    if (music_dir_is_folder(index))
+    if (music_dir_is_folder(dir))
     {
         snprintf(s_row, sizeof(s_row), "%s/", name);
     }
@@ -210,13 +279,16 @@ static void show_dir(void)
     music_path_line(line, sizeof(line), s_cwd);
     td_widget_printf(s_path, "%s", line);
 
-    td_list_set_count(s_list, music_dir_count());
-    td_list_select(s_list, 0);
+    td_list_set_count(s_list, list_count());
 
-    /* The way out exists only where there is somewhere to climb to. Not drawn
-     * and not focusable is the honest form of "there is no up here": an empty
-     * box that still answered a press would be the phantom button. */
-    td_widget_set_visible(s_up, s_cwd[0] && !at_root());
+    /*
+     * LAND ON THE FIRST THING THAT CAN BE ACTED ON, NOT ON THE WAY OUT. The
+     * parent row is real and reachable, but a fresh listing that opens with
+     * "../" highlighted would put Enter one keystroke from climbing straight
+     * back out of the folder the wearer just opened. On a folder that holds
+     * nothing but the parent row there is nothing else to select.
+     */
+    td_list_select(s_list, has_parent() && music_dir_count() > 0 ? 1 : 0);
 
     /*
      * AN EMPTY LIST NEEDS A REASON, because there are two of them and they mean
@@ -308,19 +380,23 @@ static void on_play(td_widget_t *w, void *user)
 
     const int sel = td_list_selected(s_list);
 
-    if (sel < 0 || sel >= music_dir_count())
+    if (sel < 0 || sel >= list_count())
     {
         td_widget_printf(s_message, "no track selected");
         return;
     }
-    if (music_dir_is_folder(sel))
+
+    const int dir = row_to_dir(sel);
+
+    if (row_is_parent(sel) || music_dir_is_folder(dir))
     {
         /* Play on a folder is not an error worth a message box; it is the same
-         * thing the window does when Enter lands on one. */
+         * thing the window does when Enter lands on one. The parent row takes
+         * the same path because it is one. */
         td_widget_printf(s_message, "that is a folder");
         return;
     }
-    if (!music_play_index(sel))
+    if (!music_play_index(dir))
     {
         td_widget_printf(s_message, "cannot start the player");
         return;
@@ -345,10 +421,10 @@ static void on_stop(td_widget_t *w, void *user)
  * mean "the next track of this album" instead of "descend into the next CD". */
 static int next_track_row(int from)
 {
-    const int count = music_dir_count();
+    const int count = list_count();
 
     for (int i = from + 1; i < count; i++)
-        if (!music_dir_is_folder(i))
+        if (!row_is_parent(i) && !music_dir_is_folder(row_to_dir(i)))
             return i;
     return -1;
 }
@@ -356,7 +432,11 @@ static int next_track_row(int from)
 static void play_row(int row)
 {
     td_list_select(s_list, row);
-    if (music_play_index(row))
+
+    /* The parent row is not a track. Callers walk to a file before getting
+     * here, so this is the guard that makes that a guarantee rather than a
+     * property of every caller staying correct. */
+    if (!row_is_parent(row) && music_play_index(row_to_dir(row)))
         s_play_row = row;
     else
         td_widget_printf(s_message, "cannot start the player");
@@ -368,7 +448,7 @@ static void play_row(int row)
  * only move the highlight, so browsing does not start audio. */
 static void step(int direction)
 {
-    const int count = music_dir_count();
+    const int count = list_count();
 
     if (count <= 0)
         return;
@@ -378,7 +458,14 @@ static void step(int direction)
 
     music_status_get(&st);
 
-    /* Walk in `direction` until a file is found, wrapping once. */
+    /*
+     * WALK IN `direction` UNTIL A FILE IS FOUND, WRAPPING ONCE. The parent row
+     * is skipped exactly as a folder is skipped, and for the same reason: Next
+     * means "the next track of this album", and climbing out of the album is
+     * not that. Reaching it by wrapping is fine -- the walk keeps going.
+     */
+    bool found = false;
+
     for (int n = 0; n < count; n++)
     {
         sel += direction;
@@ -388,15 +475,22 @@ static void step(int direction)
         if (sel >= count)
             sel = 0;
 
-        if (!music_dir_is_folder(sel))
+        if (!row_is_parent(sel) && !music_dir_is_folder(row_to_dir(sel)))
+        {
+            found = true;
             break;
+        }
     }
 
     td_list_select(s_list, sel);
 
-    if (st.running)
+    /* A FOLDER OF FOLDERS HAS NO NEXT TRACK. The walk then ends on something
+     * that cannot be played, so the highlight moves and nothing starts --
+     * asking the player for a directory would report a failure the wearer
+     * cannot act on, since they asked for the next track and there is none. */
+    if (found && st.running)
     {
-        if (music_play_index(sel))
+        if (music_play_index(row_to_dir(sel)))
             s_play_row = sel;
     }
     show_status();
@@ -427,11 +521,11 @@ static void path_parent(char *path)
     *slash = '\0';
 }
 
-static void on_up(td_widget_t *w, void *user)
+/* Leave the folder now showing, and put the highlight back on the folder just
+ * left out of. Called from Enter on the parent row and from nothing else --
+ * there is no button any more, which is why this takes no widget arguments. */
+static void climb_out(void)
 {
-    (void)w;
-    (void)user;
-
     if (!s_cwd[0] || at_root())
         return;
 
@@ -488,8 +582,9 @@ static void on_up(td_widget_t *w, void *user)
     td_widget_printf(s_message, "");
     show_dir();
 
-    /* Reselect the folder just left. show_dir() selected row 0, so this is a
-     * move rather than a second listing. */
+    /* Reselect the folder just left. The scan is in DIRECTORY space because the
+     * names it compares are the card's; the result is converted to the row that
+     * draws it. */
     if (!left[0])
         return;
 
@@ -497,7 +592,7 @@ static void on_up(td_widget_t *w, void *user)
     {
         if (strcmp(music_dir_name(i), left) == 0)
         {
-            td_list_select(s_list, i);
+            td_list_select(s_list, dir_to_row(i));
             break;
         }
     }
@@ -548,16 +643,30 @@ static void on_activate(td_widget_t *w, void *user)
 
     const int sel = td_list_selected(s_list);
 
-    if (sel < 0 || sel >= music_dir_count())
+    if (sel < 0 || sel >= list_count())
         return;
 
-    if (music_dir_is_folder(sel))
+    /*
+     * ENTER ON THE PARENT ROW IS ENTER ON THE WAY OUT. That is the whole point
+     * of putting it in the list: the key that goes into a folder is the key
+     * that comes out of one, so nothing has to be remembered and no second
+     * control has to be found on the glass.
+     */
+    if (row_is_parent(sel))
     {
-        descend(sel);
+        climb_out();
         return;
     }
 
-    if (music_play_index(sel))
+    const int dir = row_to_dir(sel);
+
+    if (music_dir_is_folder(dir))
+    {
+        descend(dir);
+        return;
+    }
+
+    if (music_play_index(dir))
     {
         s_play_row = sel;
         td_widget_printf(s_message, "");
@@ -605,7 +714,7 @@ static void on_tick(td_window_t *win)
     if (just_finished && s_play_row >= 0)
     {
         const char *playing = music_playing_path();
-        const char *here = music_dir_path(s_play_row);
+        const char *here = music_dir_path(row_to_dir(s_play_row));
 
         if (here && playing[0] && strcmp(here, playing) == 0)
         {
@@ -737,17 +846,25 @@ static void launch(void)
     td_widget_set_color(s_status, td_theme()->dim, TD_COLOR_DEFAULT);
 
     /*
-     * THE TRANSPORT ROW, in the order every player puts it: the way out of a
-     * folder, then back / play / forward, then stop.
+     * THE TRANSPORT ROW, in the order every player puts it: back / play /
+     * forward, then stop.
      *
-     * A BUTTON IS ITS CAPTION PLUS FOUR CELLS (widgets.c, td_button), so this row
-     * is 6 + 5 + 8 + 5 + 8 = 32 of the window's 38 cells and cannot clip at the
-     * right edge. "<" and ">" rather than "Prev" and "Next" because the words
-     * cost 8 cells each: with them the row is exactly 38, leaving nothing for a
-     * frame that takes a column, and a transport button clipped by one cell is a
-     * button a finger misses.
+     * UP IS NOT HERE ANY MORE. It was a button for a PLACE rather than for an
+     * action, and the parent row at the top of the list now does that job --
+     * where every file manager puts it, so a finger looks there first. Two
+     * controls for one duty is the duplication this project has paid for
+     * before, and this one also cost a sixth of the row.
+     *
+     * A BUTTON IS ITS CAPTION PLUS FOUR CELLS (widgets.c, td_button), so the
+     * four that remain are 5 + 8 + 5 + 8 = 26 of the window's 38 cells. They
+     * start at 6 because 26 centred in 38 leaves six cells either side, and a
+     * transport pressed against the left frame reads as though a button were
+     * missing from it -- which, once, was exactly true.
+     *
+     * "<" and ">" rather than "Prev" and "Next" because the words cost 8 cells
+     * each: with them the row is 34, and a frame that takes a column would clip
+     * the last button, which is a button a finger misses.
      */
-    s_up = td_button(s_win, 0, -2, "Up", on_up, NULL);
     td_button(s_win, 6, -2, "<", on_prev, NULL);
     td_button(s_win, 11, -2, "Play", on_play, NULL);
     td_button(s_win, 19, -2, ">", on_next, NULL);
