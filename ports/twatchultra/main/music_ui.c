@@ -1180,12 +1180,12 @@ static void launch(void)
          * control that is not there. The band's own placement is already accepted
          * as fixed-size (see above); this refuses rather than overlapping.
          */
-        const int vol_y = by + PP_ROWS;
-        const int prog_y = by + PP_ROWS + 1;
+        const int vol_y = by + PP_ROWS + 1;
+        const int prog_y = by + PP_ROWS + 2;
 
         /*
-         * THE VOLUME SLIDER TAKES THE ROW UNDER THE BAND AND THE PROGRESS BAR
-         * TAKES THE ONE BELOW IT.
+         * THE VOLUME SLIDER TAKES THE ROW UNDER THE BAND'S GAP AND THE PROGRESS
+         * BAR TAKES THE ONE BELOW IT.
          *
          * The bar came first and sat closest to the transport; the operator moved
          * it down so the two read in the order they are used -- the band drives the
@@ -1193,6 +1193,12 @@ static void launch(void)
          * how far through it is. The order is a judgement about a stack, so it is
          * recorded here rather than left to be re-derived from what was written
          * first.
+         *
+         * BOTH SIT ONE ROW FURTHER DOWN THAN THEY FIRST LANDED, leaving a blank row
+         * between the band and the slider. Without it the slider read as though it
+         * were the fourth row of the band rather than a separate control, which is
+         * the same complaint the band itself answered one cycle earlier -- a control
+         * touching the thing above it looks like part of it.
          *
          * BOTH ARE PLACED FROM THE BAND, not from the bottom edge, so the three
          * band controls and these two rows move together as one stack.
