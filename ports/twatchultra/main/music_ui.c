@@ -1180,33 +1180,39 @@ static void launch(void)
          * control that is not there. The band's own placement is already accepted
          * as fixed-size (see above); this refuses rather than overlapping.
          */
-        const int vol_y = by + PP_ROWS + 1;
-        const int prog_y = by + PP_ROWS;
+        const int vol_y = by + PP_ROWS;
+        const int prog_y = by + PP_ROWS + 1;
 
         /*
-         * THE PROGRESS BAR, DIRECTLY UNDER THE BAND AND ABOVE THE VOLUME.
+         * THE VOLUME SLIDER TAKES THE ROW UNDER THE BAND AND THE PROGRESS BAR
+         * TAKES THE ONE BELOW IT.
          *
-         * It is the band's own row-count that places it, so the three controls
-         * and the two bars read as one stack attached to the transport rather
-         * than as four things that happen to be near each other.
+         * The bar came first and sat closest to the transport; the operator moved
+         * it down so the two read in the order they are used -- the band drives the
+         * track, the volume sets the level it plays at, and the progress bar reports
+         * how far through it is. The order is a judgement about a stack, so it is
+         * recorded here rather than left to be re-derived from what was written
+         * first.
          *
-         * IT SHOWS NOTHING UNTIL THERE IS SOMETHING TRUE TO SHOW. The widget is
-         * created hidden and is raised by show_status() only when the track's
-         * own header gave a length; a bar drawn at zero for a file that cannot
-         * say how long it is would read as "stuck at the start", which is a
-         * worse lie than an absent bar.
+         * BOTH ARE PLACED FROM THE BAND, not from the bottom edge, so the three
+         * band controls and these two rows move together as one stack.
          *
-         * THIS CYCLE ONLY DISPLAYS. Making it seek is a later cycle and would
-         * replace td_progress with something focusable; keeping it a progress
-         * bar now is what stops the drawing from promising a control that does
-         * not answer yet.
+         * THE PROGRESS BAR SHOWS NOTHING UNTIL THERE IS SOMETHING TRUE TO SHOW. It
+         * is created hidden and raised by show_status() only when the track's own
+         * header gave a length; a bar drawn at zero for a file that cannot say how
+         * long it is would read as "stuck at the start", which is a worse lie than
+         * an absent bar.
+         *
+         * IT ONLY DISPLAYS. Making it seek is a later cycle and would replace
+         * td_progress with something focusable; keeping it a progress bar now is
+         * what stops the drawing from promising a control that does not answer yet.
          */
-        if (prog_y < vol_y && prog_y <= band_bottom)
+        if (prog_y <= band_bottom)
         {
             /*
              * ONE CELL OF MARGIN EITHER SIDE, AND THAT IS A LAYOUT CHOICE rather
              * than a limit of the widget. A bar running the full client width sat
-             * hard against both frames while the volume slider below it starts at
+             * hard against both frames while the volume slider beside it starts at
              * column 4 behind a "Vol" label, so the two rows read as though they
              * belonged to different windows. Pulling the bar in by one cell each
              * side is the smallest margin that separates it from the frame without
