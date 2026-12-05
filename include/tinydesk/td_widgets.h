@@ -25,7 +25,28 @@ typedef enum
     TD_WT_LIST,
     TD_WT_PROGRESS,
     TD_WT_SCROLLBAR,
+    TD_WT_TOUCHART,
 } td_widget_type_t;
+
+/*
+ * THE FLOOR FOR A CONTROL A FINGER MAY AIM AT, IN CELLS.
+ *
+ * The desktop's cell is 8x16 px on this port, which is why a touch on the
+ * framebuffer normally does nothing at all: a one-row control is a 16-pixel
+ * target, and a finger that has to land inside 16 px misses as often as it
+ * hits. A touch-art widget exists to be the exception, so it declares the size
+ * it needs rather than hoping every caller remembers -- td_touchart() refuses
+ * art smaller than this and says so on the console.
+ *
+ * 64 px square is the smallest thing that is comfortable rather than merely
+ * possible, and it is larger than the 41 px margin columns this port already
+ * asks thumbs to use.
+ */
+#define TD_TOUCHART_MIN_ROWS 4
+#define TD_TOUCHART_MIN_COLS 8
+/* Room for the art itself. Rows are NUL-terminated strings. */
+#define TD_TOUCHART_MAX_ROWS 8
+#define TD_TOUCHART_MAX_COLS 24
 
 typedef enum
 {
@@ -75,6 +96,11 @@ struct td_widget
     int anchor;              /* where Shift+click and a drag select from */
     uint8_t *marks;          /* one bit per item, from the heap */
     int marks_cap;           /* items it has room for */
+    /* touch-art: the drawing, and how much of the rect it fills. NULL and 0
+     * for every other widget type. */
+    const char *const *art;
+    uint8_t art_rows;
+    uint8_t art_cols;
 };
 
 /* Static or dynamic text. width <= 0 means "to the right edge". */
@@ -106,6 +132,42 @@ td_widget_t *td_progress(td_window_t *win, int x, int y, int width);
 
 /* Vertical scrollbar that follows and controls `target` (a list). */
 td_widget_t *td_scrollbar(td_window_t *win, int x, int y, int height, td_widget_t *target);
+
+/*
+ * A control drawn as ASCII art and big enough for a finger to aim at.
+ *
+ * THE ONLY WIDGET A TOUCH ON THE FRAMEBUFFER CAN REACH. The desktop is not a
+ * touch surface -- see touch.c -- because a cell is 8x16 px and a one-row
+ * control is a 16-pixel target. This type exists to be the exception rather
+ * than to abolish the rule: it is defined in CELLS BY CELLS (art of
+ * `rows` strings, `cols` wide, so the widget's rect is exactly that), it
+ * refuses to be created under TD_TOUCHART_MIN_ROWS by TD_TOUCHART_MIN_COLS,
+ * and the window manager routes a framebuffer touch only to a point this type
+ * covers. Everything else on the desktop stays as unreachable by finger as it
+ * was, which is the property that kept a finger on the grid from selecting
+ * list rows and dragging windows.
+ *
+ * `art` must outlive the window: it is the caller's static storage, like a
+ * caption. Rows shorter than `cols` are space-filled, and a row wider than the
+ * widget is clipped rather than wrapping -- art that wrapped would draw outside
+ * its own rect and the hit test would disagree with the picture.
+ *
+ * The widget is focusable and activates on click, Enter and Space, so a
+ * keyboard user is not the loser for it being designed for a thumb.
+ */
+td_widget_t *td_touchart(td_window_t *win, int x, int y, const char *const *art,
+                         int rows, td_widget_fn fn, void *user);
+
+/* Replace a touch-art widget's drawing, and its size with it. False when the
+ * alternative is under the size floor or the widget is not a touch-art. */
+bool td_touchart_set_art(td_widget_t *w, const char *const *art, int rows);
+
+/*
+ * Is a touch-art control covering this CLIENT point? Asked by the port's touch
+ * driver before a framebuffer touch becomes a pointer event, so that a finger
+ * can reach these and nothing else. A hidden widget is not a target.
+ */
+bool td_widgets_touch_hit(td_window_t *win, int cx, int cy);
 
 /* Common setters. */
 void td_widget_set_text(td_widget_t *w, const char *text);

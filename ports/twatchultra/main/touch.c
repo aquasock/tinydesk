@@ -991,16 +991,35 @@ static void poll_task(void *arg)
             /* An application that owns the screen gets the panel as a pointer,
              * margins included -- on those the glass is its, and a game that
              * draws its own controls near the edge needs the whole surface.
-             * On the desktop nothing here runs: the framebuffer is not a touch
-             * surface, and the margins were already handled above.
              *
              * A CLAIMED framebuffer is not this path, even when a window
              * manager window also says it owns the screen: an app that claimed
              * the pixels has been offered the margins as buttons and expects
              * them as buttons, and sending it pointer reports as well would be
-             * two answers to one press. */
+             * two answers to one press.
+             *
+             * ON THE DESKTOP THE FRAMEBUFFER IS STILL NOT A TOUCH SURFACE --
+             * WITH ONE EXCEPTION, AND IT IS ASKED FOR RATHER THAN ASSUMED. A
+             * cell is 8x16 px, so routing a finger as a pointer would put it on
+             * list rows, title bars and drag targets, which is exactly why this
+             * path used to be skipped outright. It is now taken only when the
+             * window manager says a control that DECLARED ITSELF big enough is
+             * under the finger: a touch-art widget, whose size floor the widget
+             * set enforces at creation. `td_wm_touch_wants()` is that question,
+             * and answering it here rather than blanket-enabling the path is
+             * what keeps every other pixel of the desktop as unreachable as it
+             * was. */
             if (!app || owned)
-                continue;
+            {
+                int tcol, trow;
+
+                if (app)
+                    continue;
+
+                to_cell(x, y, &tcol, &trow);
+                if (!td_wm_touch_wants(tcol, trow))
+                    continue;
+            }
 
             {
                 int col, row;

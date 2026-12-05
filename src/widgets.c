@@ -211,6 +211,90 @@ td_widget_t *td_scrollbar(td_window_t *win, int x, int y, int height, td_widget_
     return w;
 }
 
+td_widget_t *td_touchart(td_window_t *win, int x, int y, const char *const *art,
+                         int rows, td_widget_fn fn, void *user)
+{
+    /*
+     * THE SIZE FLOOR IS CHECKED HERE, NOT LEFT TO WHOEVER DRAWS THE CALL SITE.
+     * A touch-art widget that is too small is not a cosmetic mistake: it is a
+     * control the operator will aim at and miss, on a glass where every other
+     * framebuffer control is deliberately unreachable to a finger because it is
+     * too small to hit. Creating one under the floor would reopen exactly the
+     * fault the desktop's no-touch rule exists to prevent, and it would do so
+     * quietly -- so it is refused, loudly, here.
+     */
+    if (!art || rows < TD_TOUCHART_MIN_ROWS || rows > TD_TOUCHART_MAX_ROWS)
+    {
+        /* Recorded on the window rather than logged: this layer is portable and
+         * has no console. win->incomplete is the existing signal for a widget
+         * the window asked for and did not get, so a refusal that is this
+         * serious shows up where the others do. */
+        if (win)
+            win->incomplete = true;
+        return NULL;
+    }
+
+    int cols = 0;
+
+    for (int i = 0; i < rows; i++)
+    {
+        int n = art[i] ? td_utf8_len(art[i]) : 0;
+
+        if (n > cols)
+            cols = n;
+    }
+
+    if (cols < TD_TOUCHART_MIN_COLS || cols > TD_TOUCHART_MAX_COLS)
+    {
+        if (win)
+            win->incomplete = true;
+        return NULL;
+    }
+
+    td_widget_t *w = alloc_widget(win, TD_WT_TOUCHART, td_rect(x, y, cols, rows), true);
+
+    if (!w)
+        return NULL;
+
+    w->art = art;
+    w->art_rows = (uint8_t)rows;
+    w->art_cols = (uint8_t)cols;
+    w->on_activate = fn;
+    w->user = user;
+    return w;
+}
+
+/* Replace the drawing of a touch-art widget, and its size with it. Same floor
+ * and the same refusal as the constructor, because a toggle whose alternate
+ * drawing is a cell wider must not resize itself out of reach. */
+bool td_touchart_set_art(td_widget_t *w, const char *const *art, int rows)
+{
+    if (!w || w->type != TD_WT_TOUCHART || !art || rows < TD_TOUCHART_MIN_ROWS ||
+        rows > TD_TOUCHART_MAX_ROWS)
+        return false;
+
+    int cols = 0;
+
+    for (int i = 0; i < rows; i++)
+    {
+        int n = art[i] ? td_utf8_len(art[i]) : 0;
+
+        if (n > cols)
+            cols = n;
+    }
+
+    if (cols < TD_TOUCHART_MIN_COLS || cols > TD_TOUCHART_MAX_COLS)
+        return false;
+
+    w->art = art;
+    w->art_rows = (uint8_t)rows;
+    w->art_cols = (uint8_t)cols;
+    w->rect.w = cols;
+    w->rect.h = rows;
+    td_wm_invalidate();
+    return true;
+}
+
 /* ------------------------------------------------------------ setters */
 
 void td_widget_set_text(td_widget_t *w, const char *text)
@@ -509,6 +593,41 @@ void td_list_select(td_widget_t *w, int index)
     td_wm_invalidate();
 }
 
+/*
+ * IS THERE A CONTROL HERE THAT A FINGER IS ALLOWED TO AIM AT?
+ *
+ * The port's touch driver asks this before it turns a touch on the framebuffer
+ * into a pointer event, and it is the whole reason touch-art exists. The
+ * desktop is not a touch surface -- a cell is 8x16 px, and a one-row control is
+ * a 16-pixel target that a finger misses about as often as it hits -- so
+ * routing a framebuffer touch as a pointer would put fingers on list rows,
+ * title bars and drag targets. A touch-art widget is the declared exception: it
+ * is big enough by construction (td_touchart refuses anything smaller), and
+ * this query names exactly the points it covers.
+ *
+ * `cx`, `cy` are CLIENT coordinates. Only the widget kind matters, not which
+ * window it is in, so the caller decides which window to ask about.
+ *
+ * A WIDGET THAT IS NOT VISIBLE IS NOT A TARGET, which matters for a button that
+ * appears and disappears the way the transport does: a hidden control that
+ * still took a touch would be the phantom button this port has recorded twice.
+ */
+bool td_widgets_touch_hit(td_window_t *win, int cx, int cy)
+{
+    if (!win)
+        return false;
+
+    for (td_widget_t *w = win->widgets; w; w = w->next)
+    {
+        if (!w->visible || w->type != TD_WT_TOUCHART)
+            continue;
+
+        if (td_rect_contains(local_rect(w), cx, cy))
+            return true;
+    }
+    return false;
+}
+
 /* ------------------------------------------------------------ drawing */
 
 static void draw_label(const td_widget_t *w, td_rect_t r, const td_theme_t *t)
@@ -547,6 +666,59 @@ static void draw_button(const td_widget_t *w, td_rect_t r, bool focused, const t
     td_putc(r.x, r.y, '[', fg, bg, attr);
     td_textn(r.x + 2, r.y, TXT(w), r.w - 4, fg, bg, attr);
     td_putc(r.x + r.w - 1, r.y, ']', fg, bg, attr);
+}
+
+/*
+ * THE ART IS DRAWN ONE CELL AT A TIME, NOT AS A STRING.
+ *
+ * The desktop's text writer treats the cell grid as a terminal: it tracks what
+ * is on the glass so it can skip unchanged runs, and a clear-to-end-of-line
+ * would be cheaper but would also be a second thing writing cells the widget
+ * does not own. So the rect is filled and then each row of art is written a
+ * character at a time, space-padded to the full width -- padding matters,
+ * because a row of art shorter than the widget must not leave whatever was
+ * underneath it showing through the middle of a button.
+ *
+ * A ROW WIDER THAN THE RECT IS CLIPPED, never wrapped. Wrapping would draw
+ * outside the widget's own rect, and the hit test would then disagree with the
+ * picture about where the control is -- the label/duty fault this port has
+ * removed repeatedly, in the one place where it is a finger that finds it.
+ */
+static void draw_touchart(const td_widget_t *w, td_rect_t r, bool focused, const td_theme_t *t)
+{
+    bool lit = focused || hovered(w);
+    uint8_t fg = lit ? t->focus_fg : pick(w->fg, t->button_fg);
+    uint8_t bg = lit ? t->focus_bg : pick(w->bg, t->button_bg);
+
+    /* A REVERSED BUTTON IS THE PRESSED STATE, and it is the only press
+     * feedback this art gets: the drawing is the caller's, so the widget cannot
+     * swap its own picture. Reversing the colours is visible on every art and
+     * needs nothing from the app. */
+    uint8_t attr = w->pressed ? TD_REVERSE : 0;
+
+    td_fill(r, ' ', fg, bg);
+
+    for (int i = 0; i < w->art_rows && i < r.h; i++)
+    {
+        const char *row = w->art[i];
+
+        if (!row)
+            continue;
+
+        /* Walk cell by cell, because the art may be UTF-8: block glyphs are
+         * three bytes each and td_textn() takes a byte count, so handing it a
+         * truncated string is what would cut a glyph in half. */
+        const char *p = row;
+
+        for (int c = 0; c < r.w && *p; c++)
+        {
+            uint32_t cp = td_utf8_next(&p);
+
+            if (!cp)
+                break;
+            td_putc(r.x + c, r.y + i, cp, fg, bg, attr);
+        }
+    }
 }
 
 static void draw_checkbox(const td_widget_t *w, td_rect_t r, bool focused, const td_theme_t *t)
@@ -664,6 +836,9 @@ void td_widgets_draw(td_window_t *win)
             break;
         case TD_WT_SCROLLBAR:
             draw_scrollbar(w, r, t);
+            break;
+        case TD_WT_TOUCHART:
+            draw_touchart(w, r, focused, t);
             break;
         default:
             break;
@@ -909,6 +1084,7 @@ static bool widget_key(td_widget_t *w, const td_event_t *ev)
     switch (w->type)
     {
     case TD_WT_BUTTON:
+    case TD_WT_TOUCHART:
         if (!enter_or_space)
             return false;
         activate(w);
@@ -960,6 +1136,7 @@ static void widget_press(td_widget_t *w, const td_event_t *ev, td_rect_t r)
     switch (w->type)
     {
     case TD_WT_BUTTON:
+    case TD_WT_TOUCHART:
         w->pressed = true;
         s_pressed = w;
         break;
@@ -1078,7 +1255,7 @@ static bool widgets_mouse(td_window_t *win, const td_event_t *ev)
         if (ev->action == TD_MOUSE_RELEASE)
         {
             s_pressed = NULL;
-            if (w->type == TD_WT_BUTTON && w->pressed)
+            if ((w->type == TD_WT_BUTTON || w->type == TD_WT_TOUCHART) && w->pressed)
             {
                 w->pressed = false;
                 activate(w);

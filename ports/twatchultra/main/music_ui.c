@@ -92,6 +92,45 @@ static const char *const k_roots[] = {
 
 static td_window_t *s_win;
 static td_widget_t *s_list, *s_path, *s_now, *s_status, *s_message;
+static td_widget_t *s_pp;      /* the play/pause touch button */
+
+/*
+ * THE TRANSPORT BUTTON'S TWO DRAWINGS, AND WHY THEY ARE BLOCKS.
+ *
+ * A 4-row button is 64 px tall on this port, which is the smallest thing worth
+ * putting a finger on -- and 64 px of an 8-px column is 8 columns, so the
+ * button is a square and the art is 8x4 cells.
+ *
+ * FOUR ROWS IS NOT ENOUGH VERTICAL RESOLUTION FOR AN EASY TRIANGLE. The obvious
+ * half-block taper (four rows narrowing symmetrically) reads as a letter D: the
+ * eye needs the apex and the base to differ by more than one row to see a slope.
+ * What works is a VERTICAL LEFT EDGE and a sloping right edge, which is also
+ * what a play symbol is: the stem is where the eye starts and the point is where
+ * it lands. The half blocks do the slope one cell at a time, since a quadrant
+ * block would be the right tool and this font does not have them.
+ *
+ * THE PAUSE BARS ARE TWO CELLS WIDE RATHER THAN ONE because a one-cell bar and
+ * a two-cell gap at 8 px reads as a dotted line, and because the 16 px of rows
+ * gives a bar height that wants matching width. U+25AE BLACK VERTICAL RECTANGLE
+ * was tried first and is not usable here: it is 6 px tall inside a 16 px cell,
+ * so four of them stack into four dashes rather than a column.
+ */
+static const char *const k_art_play[] = {
+    "  \xe2\x96\x88\xe2\x96\x84    ",   /* 2sp, full, lower-half, 4sp */
+    "  \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x84 ",
+    "  \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x80 ",
+    "  \xe2\x96\x88\xe2\x96\x80    ",
+};
+
+static const char *const k_art_pause[] = {
+    " \xe2\x96\x88\xe2\x96\x88  \xe2\x96\x88\xe2\x96\x88 ",
+    " \xe2\x96\x88\xe2\x96\x88  \xe2\x96\x88\xe2\x96\x88 ",
+    " \xe2\x96\x88\xe2\x96\x88  \xe2\x96\x88\xe2\x96\x88 ",
+    " \xe2\x96\x88\xe2\x96\x88  \xe2\x96\x88\xe2\x96\x88 ",
+};
+
+#define PP_ROWS 4
+#define PP_COLS 8
 
 /* The root that was found, and the directory the list is showing. Both are ""
  * before the first scan, and s_root == s_cwd means "at the top". */
@@ -105,6 +144,7 @@ static int s_shown_state = -1;
 static int s_shown_index = -2;
 static uint32_t s_shown_seconds;
 static bool s_shown_running;
+static bool s_shown_paused;
 
 /* The row the playing track was started from, so "next" after it finishes means
  * the next row after the one it came from rather than after wherever the
@@ -332,12 +372,19 @@ static void show_status(void)
          * number that is not true, so the field is left out until it is known
          * rather than shown wrong and corrected half a second later.
          */
+        /*
+         * A HELD STREAM IS NOT A PLAYING ONE. The task is still on a stream and
+         * the clock is still the elapsed position, but no sound is coming out,
+         * so "playing" over a frozen clock is a status line lying about the one
+         * thing it exists to report. PAUSED says what the glass is doing, and it
+         * is the same word the button's own drawing promises.
+         */
+        const char *what = st.state != 1 ? "stopping" : (st.paused ? "paused" : "playing");
+
         if (st.rate)
-            snprintf(line, sizeof(line), "%s  %s  %lu Hz", t,
-                     st.state == 1 ? "playing" : "stopping", (unsigned long)st.rate);
+            snprintf(line, sizeof(line), "%s  %s  %lu Hz", t, what, (unsigned long)st.rate);
         else
-            snprintf(line, sizeof(line), "%s  %s", t,
-                     st.state == 1 ? "playing" : "stopping");
+            snprintf(line, sizeof(line), "%s  %s", t, what);
         /* The NAME COMES FROM THE PATH, not from st.index: the index is a row
          * in whatever listing is on the glass, and the wearer may have browsed
          * away from the folder the track was started in. */
@@ -362,12 +409,14 @@ static void show_status(void)
     const uint32_t secs = st.seconds;
 
     if (st.state != s_shown_state || st.index != s_shown_index ||
-        st.running != s_shown_running || secs != s_shown_seconds)
+        st.running != s_shown_running || secs != s_shown_seconds ||
+        st.paused != s_shown_paused)
     {
         s_shown_state = st.state;
         s_shown_index = st.index;
         s_shown_running = st.running;
         s_shown_seconds = secs;
+        s_shown_paused = st.paused;
         if (s_win)
             td_win_invalidate(s_win);
     }
@@ -678,6 +727,71 @@ static void on_activate(td_widget_t *w, void *user)
     show_status();
 }
 
+/* Which drawing is on the button now, so the art is only replaced when the
+ * answer changes: td_touchart_set_art() invalidates the window, and a 500 ms
+ * tick that redrew unconditionally would repaint the desktop twice a second. */
+static bool s_pp_shows_pause;
+
+/*
+ * THE BUTTON SHOWS THE ACTION, NOT THE STATE.
+ *
+ * While sound is coming out it shows pause bars, because that is what pressing
+ * it will do; when stopped, paused or finished it shows the triangle. The
+ * alternative -- bars while paused, so the picture means "this is paused" --
+ * makes the button a status light the wearer has to read before deciding
+ * whether pressing it starts or stops.
+ *
+ * A PAUSED PLAYER SHOWS THE TRIANGLE, which is the same rule: the action
+ * available is "carry on". That is also why paused is not a fourth player
+ * state: the pause is a hold on the stream, and what the wearer can DO with a
+ * held stream is resume.
+ */
+static void show_pp(void)
+{
+    music_status_t st;
+
+    music_status_get(&st);
+
+    const bool want_pause = st.running && st.state == 1 && !st.paused;
+
+    if (want_pause == s_pp_shows_pause && s_pp)
+        return;
+
+    s_pp_shows_pause = want_pause;
+
+    if (s_pp)
+        td_touchart_set_art(s_pp, want_pause ? k_art_pause : k_art_play, PP_ROWS);
+}
+
+/*
+ * PRESSING THE BUTTON DOES WHAT IT SHOWS: hold a running track, resume a held
+ * one, and start the selected row when there is nothing to hold or resume.
+ *
+ * The last case is the transport's existing Play, reused rather than copied, so
+ * "no track selected" and "that is a folder" say what they always said.
+ */
+static void on_play_pause(td_widget_t *w, void *user)
+{
+    (void)w;
+    (void)user;
+
+    music_status_t st;
+
+    music_status_get(&st);
+
+    if (st.running && st.state == 1)
+    {
+        music_set_paused(!st.paused);
+        s_shown_state = -1;      /* force the next show_status to redraw */
+        show_status();
+        show_pp();
+        return;
+    }
+
+    on_play(NULL, NULL);
+    show_pp();
+}
+
 static void on_tick(td_window_t *win)
 {
     (void)win;
@@ -726,6 +840,10 @@ static void on_tick(td_window_t *win)
     }
 
     show_status();
+    /* The button's art follows the player, so it is refreshed on the same tick
+     * that refreshes the clock. It compares before it redraws, so a track that
+     * is simply playing costs nothing. */
+    show_pp();
 }
 
 static void on_close(td_window_t *win)
@@ -734,6 +852,10 @@ static void on_close(td_window_t *win)
     /* The track keeps playing: this is a view, and a person who closes the
      * window to look at something else has not asked for the music to stop. */
     s_win = NULL;
+    /* The widgets went with the window; the pointer must not outlive them or
+     * the next tick would draw art into a freed widget. */
+    s_pp = NULL;
+    s_pp_shows_pause = false;
 }
 
 static void launch(void)
@@ -839,6 +961,39 @@ static void launch(void)
         s_list = td_list(s_win, td_rect(0, LIST_ROWS_ABOVE, -1, rows), item_text,
                          on_activate, NULL);
         td_scrollbar(s_win, -1, LIST_ROWS_ABOVE, rows, s_list);
+
+        /*
+         * THE PLAY/PAUSE BUTTON, CENTRED IN WHAT THE LIST LEFT BEHIND.
+         *
+         * The band between the list and the now-playing line is the space the
+         * library gave up when its rows were halved, and the transport's one
+         * frequently-wanted control belongs in it rather than in the row of
+         * four along the bottom.
+         *
+         * CENTRED, AND THAT IS ALL IT IS FOR NOW: the operator asked for it in
+         * the middle of the empty space with nothing beside it. A transport
+         * strip would go either side of it later, which is why the arithmetic
+         * is written around the button's own size rather than against the band's
+         * edges -- adding a neighbour should not move this one.
+         *
+         * IT DOES NOT RECENTRE ON A RESIZE, and that is a known and accepted
+         * limit rather than an oversight: the widget set places widgets at a
+         * point or against an edge, and "centred" is neither, so a window
+         * dragged bigger would leave the button where it was. This window opens
+         * maximised -- TD_OPEN_MAXIMIZED is set for this board -- and the
+         * desktop is a fixed 40x26, so the client it is laid out for is the one
+         * it keeps.
+         */
+        const int band_top = LIST_ROWS_ABOVE + rows;
+        const int band_bottom = client.h - LIST_ROWS_BELOW - 1;   /* last free row */
+        const int band_h = band_bottom - band_top + 1;
+        const int bx = (client.w - PP_COLS) / 2;
+        int by = band_top + (band_h - PP_ROWS) / 2;
+
+        if (by < band_top)
+            by = band_top;
+
+        s_pp = td_touchart(s_win, bx, by, k_art_play, PP_ROWS, on_play_pause, NULL);
     }
 
     s_now = td_label(s_win, 0, -4, 0, "");

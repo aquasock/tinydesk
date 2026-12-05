@@ -335,6 +335,20 @@ int td_wm_desktop_rows(void);
   /* Top-most visible window at a screen cell, or NULL (desktop). */
 td_window_t *td_wm_window_at(int x, int y);
 
+  /*
+ * WOULD A TOUCH AT THIS SCREEN CELL REACH A CONTROL THAT WANTS ONE?
+ *
+ * The single question the port's touch driver asks before it turns a touch on
+ * the framebuffer into a pointer press. True only when the top-most window at
+ * that cell has a touch-art widget covering the point: those declare
+ * themselves big enough for a finger, and nothing else on the desktop does.
+ *
+ * It exists so the desktop stays as unreachable to a fingertip as it was --
+ * a touch on a list row, a title bar or a drag target must not become a click
+ * -- while a deliberately large control can still be used without a mouse.
+ */
+bool td_wm_touch_wants(int x, int y);
+
   /* Last known mouse position in screen cells; false before the first mouse
  * event. Used for hover highlights. */
 bool td_wm_mouse_pos(int *x, int *y);

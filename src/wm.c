@@ -1834,6 +1834,24 @@ static void taskbar_click(int x)
 }
 
   /* Top-most visible window containing the cell, or NULL for the desktop. */
+bool td_wm_touch_wants(int x, int y)
+{
+    td_window_t *w = td_wm_window_at(x, y);
+
+    if (!w)
+        return false;
+
+    td_rect_t c = td_win_client(w);
+
+    /* A point on the frame is the window manager's, not the widget's: a
+     * touch-art control can only be on the client, so the frame stays as
+     * mouse-only as it was. */
+    if (!td_rect_contains(c, x, y))
+        return false;
+
+    return td_widgets_touch_hit(w, x - c.x, y - c.y);
+}
+
 td_window_t *td_wm_window_at(int x, int y)
 {
     for (int i = s_order_count - 1; i >= 0; i--)

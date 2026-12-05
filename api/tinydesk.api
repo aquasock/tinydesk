@@ -560,12 +560,16 @@ td_vterm.h: void td_vterm_resize(td_vterm_t *vt, int cols, int rows);
 td_vterm.h: void td_vterm_write(td_vterm_t *vt, const uint8_t *data, int len);
 td_vterm.h: int td_vterm_scrollback_lines(const td_vterm_t *vt);
 td_vterm.h: void td_vterm_draw(const td_vterm_t *vt, int x, int y, int scroll_back, bool show_cursor);
+td_widgets.h: #define TD_TOUCHART_MIN_ROWS 4
+td_widgets.h: #define TD_TOUCHART_MIN_COLS 8
+td_widgets.h: #define TD_TOUCHART_MAX_ROWS 8
+td_widgets.h: #define TD_TOUCHART_MAX_COLS 24
 td_widgets.h: #define TD_COLOR_DEFAULT (-1)
-td_widgets.h: typedef enum { TD_WT_LABEL, TD_WT_BUTTON, TD_WT_CHECKBOX, TD_WT_TEXTBOX, TD_WT_LIST, TD_WT_PROGRESS, TD_WT_SCROLLBAR, } td_widget_type_t;
+td_widgets.h: typedef enum { TD_WT_LABEL, TD_WT_BUTTON, TD_WT_CHECKBOX, TD_WT_TEXTBOX, TD_WT_LIST, TD_WT_PROGRESS, TD_WT_SCROLLBAR, TD_WT_TOUCHART, } td_widget_type_t;
 td_widgets.h: typedef enum { TD_ALIGN_LEFT, TD_ALIGN_CENTER, TD_ALIGN_RIGHT } td_align_t;
 td_widgets.h: typedef void (*td_widget_fn)(td_widget_t *w, void *user);
 td_widgets.h: typedef const char *(*td_list_item_fn)(td_widget_t *w, int index, int *fg, void *user);
-td_widgets.h: struct td_widget { bool used; uint8_t type; uint8_t align; bool focusable; bool visible; bool pressed; bool secret; td_rect_t rect; td_window_t *win; td_widget_t *next; char text[TD_TEXT_MAX]; char *ext; int ext_cap; int value; int scroll; int count; int maxlen; int fg, bg; td_widget_fn on_activate; td_list_item_fn get_item; td_widget_t *target; uint32_t last_click_ms; void *user; bool multi; bool band; int anchor; uint8_t *marks; int marks_cap; };
+td_widgets.h: struct td_widget { bool used; uint8_t type; uint8_t align; bool focusable; bool visible; bool pressed; bool secret; td_rect_t rect; td_window_t *win; td_widget_t *next; char text[TD_TEXT_MAX]; char *ext; int ext_cap; int value; int scroll; int count; int maxlen; int fg, bg; td_widget_fn on_activate; td_list_item_fn get_item; td_widget_t *target; uint32_t last_click_ms; void *user; bool multi; bool band; int anchor; uint8_t *marks; int marks_cap; const char *const *art; uint8_t art_rows; uint8_t art_cols; };
 td_widgets.h: td_widget_t *td_label(td_window_t *win, int x, int y, int width, const char *text);
 td_widgets.h: td_widget_t *td_button(td_window_t *win, int x, int y, const char *caption, td_widget_fn fn, void *user);
 td_widgets.h: td_widget_t *td_checkbox(td_window_t *win, int x, int y, const char *caption, bool checked, td_widget_fn fn, void *user);
@@ -574,6 +578,9 @@ td_widgets.h: bool td_widgets_paste(td_window_t *win);
 td_widgets.h: td_widget_t *td_list(td_window_t *win, td_rect_t rect, td_list_item_fn get_item, td_widget_fn fn, void *user);
 td_widgets.h: td_widget_t *td_progress(td_window_t *win, int x, int y, int width);
 td_widgets.h: td_widget_t *td_scrollbar(td_window_t *win, int x, int y, int height, td_widget_t *target);
+td_widgets.h: td_widget_t *td_touchart(td_window_t *win, int x, int y, const char *const *art, int rows, td_widget_fn fn, void *user);
+td_widgets.h: bool td_touchart_set_art(td_widget_t *w, const char *const *art, int rows);
+td_widgets.h: bool td_widgets_touch_hit(td_window_t *win, int cx, int cy);
 td_widgets.h: void td_widget_set_text(td_widget_t *w, const char *text);
 td_widgets.h: const char *td_widget_text(const td_widget_t *w);
 td_widgets.h: void td_textbox_set_buffer(td_widget_t *w, char *buf, int cap);
@@ -687,6 +694,7 @@ td_wm.h: bool td_menu_is_open(void);
 td_wm.h: int td_wm_windows(td_window_t **out, int max);
 td_wm.h: int td_wm_desktop_rows(void);
 td_wm.h: td_window_t *td_wm_window_at(int x, int y);
+td_wm.h: bool td_wm_touch_wants(int x, int y);
 td_wm.h: bool td_wm_mouse_pos(int *x, int *y);
 td_wm.h: void td_wm_set_pointer(bool on);
 td_wm.h: typedef struct { const char *name; void (*launch)(void); const char *icon; } td_app_t;

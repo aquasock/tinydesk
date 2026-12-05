@@ -7,6 +7,19 @@ embedded shell. MQTT and Modbus apps connect the desktop to real projects.
 This release is a developer preview: expect rough edges, and please report
 what breaks.
 
+## New in 0.5.0
+
+* **Touch-art button (`td_touchart()`):** a control drawn as ASCII art and
+  sized in cells by cells, so a fingertip can use it. The desktop has never
+  been a touch surface -- a cell is 8x16 px and a one-row control is a
+  16-pixel target -- and this is the declared exception rather than the end of
+  that rule: `td_touchart()` refuses art under 4 rows by 8 columns (64x64 px on
+  the watch port), and `td_wm_touch_wants()` routes a framebuffer touch only to
+  a point one of these covers, so list rows, title bars and drag targets stay
+  as unreachable by finger as they were. The widget is focusable and activates
+  on click, Enter and Space, and `td_touchart_set_art()` swaps the drawing for
+  a toggle without moving the control out of reach.
+
 ## New in 0.4.0
 
 * **Bluetooth keyboards and mice** (`bt.enable = 1`): the **Bluetooth** app

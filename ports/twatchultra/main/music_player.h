@@ -54,6 +54,7 @@
 typedef struct
 {
     bool running;         /* the playback task exists */
+    bool paused;          /* running but not feeding the amplifier */
     int state;            /* 0 idle, 1 playing, 2 finished, 3 error */
     int index;            /* playlist entry, -1 for a path played directly */
     uint32_t frames;      /* stereo frames written to the amplifier */
@@ -313,6 +314,17 @@ bool music_play_path(const char *path);
 
 /* Stop. Returns at once; the task closes the stream and frees its buffers. */
 void music_stop(void);
+
+/*
+ * Hold the stream where it is, or let it carry on.
+ *
+ * The stream stays open and the decoder keeps its position, so the speaker
+ * falls silent because the amplifier's ring drains rather than because the amp
+ * is switched off. Ignored when nothing is playing -- a pause requested while
+ * idle must not latch onto the next track started.
+ */
+void music_set_paused(bool paused);
+bool music_paused(void);
 
 void music_status_get(music_status_t *out);
 

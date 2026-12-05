@@ -99,6 +99,22 @@ static char s_path[MUSIC_PATH_MAX];
 static TaskHandle_t s_task;
 static volatile bool s_stop;
 static volatile int s_state;
+/*
+ * PAUSED IS A FLAG, NOT A STATE, AND THAT IS THE WHOLE DESIGN.
+ *
+ * The play loop's pause is "stop asking the amplifier for room", which needs no
+ * unwinding: the stream stays open, the decoder keeps its position, and the I2S
+ * ring drains over a few milliseconds so the speaker goes quiet by having
+ * nothing to say rather than by being switched off. Resume clears the flag and
+ * the loop carries on from the same sample.
+ *
+ * s_state therefore stays 1 while paused -- the task IS still playing a stream,
+ * it is just not feeding it -- and the flag is what the status reports. Making
+ * paused a fourth state would have meant every existing test of "== 1" (running,
+ * end-of-track, auto-advance) had to learn about it, for a condition that lasts
+ * as long as a thumb is on a button.
+ */
+static volatile bool s_pause;
 static volatile uint32_t s_frames;
 static volatile uint32_t s_calls;
 /* The playlist entry being played, or -1 when a bare path was given. */
@@ -313,6 +329,21 @@ static void play_task(void *arg)
 
             if (samples > 0)
             {
+                /*
+                 * THE PAUSE HOLDS HERE, BETWEEN DECODE AND WRITE, AND THE WAIT
+                 * IS BOUNDED SO THE TASK STAYS RESPONSIVE. Nothing is written
+                 * while paused, so the ring drains and the speaker falls
+                 * silent; on resume the same `samples` are written and no audio
+                 * is lost. The 10 ms wait is a delay, not a poll loop with a
+                 * spin: this task runs on the same core the decoder does and
+                 * has nothing to do until it is resumed.
+                 */
+                while (s_pause && !s_stop)
+                    vTaskDelay(pdMS_TO_TICKS(10));
+
+                if (s_stop)
+                    break;
+
                 const size_t frames = samples / 2;
 
                 for (size_t i = 0; i < samples; i++)
@@ -437,6 +468,7 @@ static bool start(const char *path, int index)
     snprintf(s_path, sizeof(s_path), "%s", path);
     s_index = index;
     s_stop = false;
+    s_pause = false;
     s_state = 1;
     s_frames = 0;
     s_calls = 0;
@@ -865,6 +897,26 @@ void music_stop(void)
     s_stop = true;
 }
 
+/*
+ * PAUSE AND RESUME, WHICH ARE THE SAME CALL.
+ *
+ * Only meaningful while a task is running: asking to pause an idle player is
+ * not an error, it is a request with nothing to hold, so it is ignored rather
+ * than remembered. A flag set while idle would otherwise pause the NEXT track
+ * the wearer started, which is the sort of latched state a person reads as the
+ * player being broken.
+ */
+void music_set_paused(bool paused)
+{
+    if (s_task)
+        s_pause = paused;
+}
+
+bool music_paused(void)
+{
+    return s_task && s_pause;
+}
+
 void music_status_get(music_status_t *out)
 {
     if (!out)
@@ -903,6 +955,10 @@ void music_status_get(music_status_t *out)
      * decoder gives: FLAC header durations are not always present and a
      * progress bar that freezes is worse than no bar. */
     out->seconds = out->rate ? out->frames / out->rate : 0;
+    /* Paused is reported separately from the state, because the task is still
+     * playing a stream -- see s_pause. A window that wants to know whether
+     * sound is coming out has to ask both. */
+    out->paused = s_task && s_pause;
     out->errors = s_errors;
     out->short_writes = s_short;
     out->message = s_msg;
