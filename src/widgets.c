@@ -203,6 +203,43 @@ td_widget_t *td_progress(td_window_t *win, int x, int y, int width)
     return alloc_widget(win, TD_WT_PROGRESS, td_rect(x, y, width, 1), false);
 }
 
+/*
+ * THE SLIDER IS FOCUSABLE, and that boolean is the whole of its keyboard story:
+ * alloc_widget() makes it the window's focus when it is the first focusable
+ * widget, td_widgets_focus_next() includes it in the Tab chain, and widget_key()
+ * only ever sees the focused widget, so Left and Right reach it without any of
+ * them needing to know a slider exists.
+ */
+td_widget_t *td_slider(td_window_t *win, int x, int y, int width, int percent,
+                       td_widget_fn fn, void *user)
+{
+    td_widget_t *w = alloc_widget(win, TD_WT_SLIDER, td_rect(x, y, width, 1), true);
+    if (w)
+    {
+        w->value = clamp(percent, 0, 100);
+        w->on_activate = fn;
+        w->user = user;
+    }
+    return w;
+}
+
+int td_slider_get(const td_widget_t *w)
+{
+    return w && w->type == TD_WT_SLIDER ? w->value : 0;
+}
+
+void td_slider_set(td_widget_t *w, int percent)
+{
+    if (!w || w->type != TD_WT_SLIDER)
+        return;
+    percent = clamp(percent, 0, 100);
+    if (w->value != percent)
+    {
+        w->value = percent;
+        td_wm_invalidate();
+    }
+}
+
 td_widget_t *td_scrollbar(td_window_t *win, int x, int y, int height, td_widget_t *target)
 {
     td_widget_t *w = alloc_widget(win, TD_WT_SCROLLBAR, td_rect(x, y, 1, height), false);
@@ -822,6 +859,51 @@ static void draw_progress(const td_widget_t *w, td_rect_t r, const td_theme_t *t
         td_putc(r.x + x, r.y, x < filled ? 0x2588 : 0x2591, fg, bg, 0);
 }
 
+/*
+ * A SLIDER IS A PROGRESS BAR THAT ANSWERS BACK, and it is drawn as one: the same
+ * full block for the filled part and the same light shade for the rest. That is
+ * deliberate rather than lazy. This glass already shows a level as that pair of
+ * glyphs, so a second visual language for the same idea would be one more thing
+ * to learn for no gain, and a one-row control has no height to spend on a knob.
+ *
+ * THE VALUE IS INSIDE THE WIDGET, not in a label beside it: two widgets showing
+ * one number are two things to keep in step, and this project has paid for that
+ * shape before. The digits take the last four cells -- "100%" is the widest form
+ * -- and the track gets what is left.
+ *
+ * FOCUS IS SHOWN ON THE DIGITS, not by inverting or recolouring the track. The
+ * wearer needs to know which control the arrow keys will move, and the number is
+ * where a glance lands; a track that changed colour on focus would read as a
+ * different level at a glance, which is the one thing a level display must never
+ * do.
+ */
+static void draw_slider(const td_widget_t *w, td_rect_t r, bool focused, const td_theme_t *t)
+{
+    uint8_t fg = pick(w->fg, t->accent);
+    uint8_t bg = pick(w->bg, t->win_bg);
+
+    int track = r.w - 4;
+
+    if (track < 0)
+        track = 0;
+
+    const int filled = track * w->value / 100;
+
+    for (int x = 0; x < track; x++)
+        td_putc(r.x + x, r.y, x < filled ? 0x2588 : 0x2591, fg, bg, 0);
+
+    /* Always four characters, so the cells the text does not overwrite in a
+     * short window cannot keep a previous value's glyphs. */
+    char pct[8];
+
+    snprintf(pct, sizeof pct, "%3d%%", w->value);
+
+    uint8_t cfg = focused ? t->focus_fg : fg;
+    uint8_t cbg = focused ? t->focus_bg : bg;
+
+    td_textn(r.x + track, r.y, pct, r.w - track, cfg, cbg, 0);
+}
+
 static void draw_scrollbar(const td_widget_t *w, td_rect_t r, const td_theme_t *t)
 {
     const td_widget_t *list = w->target;
@@ -864,6 +946,9 @@ void td_widgets_draw(td_window_t *win)
             break;
         case TD_WT_PROGRESS:
             draw_progress(w, r, t);
+            break;
+        case TD_WT_SLIDER:
+            draw_slider(w, r, focused, t);
             break;
         case TD_WT_SCROLLBAR:
             draw_scrollbar(w, r, t);
@@ -1109,6 +1194,64 @@ static bool list_key(td_widget_t *w, const td_event_t *ev)
     }
 }
 
+/*
+ * THE SLIDER'S KEYS, AND WHY LEFT AND RIGHT ARE THE ONES THAT MATTER.
+ *
+ * On this port the right-hand margin of the glass is a column of four arrow
+ * buttons that send the arrow keys (touch.c's s_rkey), so Left and Right here are
+ * a thumb on the watch, not a figure on a keyboard -- which is exactly what the
+ * operator asked for when the control was specified.
+ *
+ * Home and End are here because a USB or BLE keyboard has them and a control that
+ * stops at 90 percent when someone presses End is a control that does not work.
+ * They cost two cases and no layout.
+ *
+ * A KEY THAT DOES NOTHING RETURNS FALSE, so the window and then the desktop get
+ * their chance at it. That matters for Up and Down: a slider does not claim them,
+ * so a focused slider does not silently swallow the keys a list beside it would
+ * use for movement.
+ */
+static bool slider_key(td_widget_t *w, const td_event_t *ev)
+{
+    int value = w->value;
+
+    switch (ev->key)
+    {
+    case TD_KEY_LEFT:
+        value -= TD_SLIDER_STEP;
+        break;
+    case TD_KEY_RIGHT:
+        value += TD_SLIDER_STEP;
+        break;
+    case TD_KEY_HOME:
+        value = 0;
+        break;
+    case TD_KEY_END:
+        value = 100;
+        break;
+    default:
+        return false;
+    }
+
+    value = clamp(value, 0, 100);
+
+    /* A press at either end is consumed rather than passed on, even though it
+     * changes nothing: the key did reach a control that owns it, and letting it
+     * fall through would move something else instead of doing nothing. */
+    if (value == w->value)
+        return true;
+
+    w->value = value;
+    td_wm_invalidate();
+
+    /* The callback runs on every change, so the app hears each step rather than
+     * discovering the final value later. */
+    if (w->on_activate)
+        w->on_activate(w, w->user);
+
+    return true;
+}
+
 static bool widget_key(td_widget_t *w, const td_event_t *ev)
 {
     bool enter_or_space = ev->key == TD_KEY_ENTER || ev->key == ' ';
@@ -1135,6 +1278,8 @@ static bool widget_key(td_widget_t *w, const td_event_t *ev)
         return textbox_key(w, ev);
     case TD_WT_LIST:
         return list_key(w, ev);
+    case TD_WT_SLIDER:
+        return slider_key(w, ev);
     default:
         return false;
     }

@@ -400,6 +400,106 @@ static void test_checkbox_button_progress(void)
     CHECK_EQ(cell(r.x + 5, r.y)->ch, 0x2591);
 }
 
+/* -------------------------------------------------------------- slider */
+
+static int s_slides;
+static void on_slide(td_widget_t *w, void *user)
+{
+    (void)user;
+    (void)w;
+    s_slides++;
+}
+
+/*
+ * THE SLIDER'S CONTRACT: it holds a clamped 0..100, Tab reaches it, Right and
+ * Left move it in tens, and the callback fires per CHANGE rather than per press.
+ *
+ * The distinction between "a press that changed nothing" and "a press that did
+ * something" is the one worth testing, because it is the one an app can see: a
+ * callback on every press would have the music player recomputing a gain it
+ * already has, and a key that fell through instead of being consumed would move
+ * whatever is behind it.
+ */
+static void test_slider(void)
+{
+    td_window_t *w = new_window();
+    td_widget_t *list = td_list(w, td_rect(0, 0, 20, 3), NULL, NULL, NULL);
+    td_widget_t *sl = td_slider(w, 0, 4, 20, 50, on_slide, NULL);
+
+    CHECK(sl && sl->type == TD_WT_SLIDER);
+    CHECK(sl->focusable);
+    CHECK_EQ(td_slider_get(sl), 50);
+    CHECK_EQ(td_slider_get(NULL), 0);
+
+    /* The list is first and takes the focus; Tab then reaches the slider, which
+     * is the whole of what a focusable control has to do to be usable here. */
+    CHECK(w->focus == list);
+    key(TD_KEY_TAB, 0);
+    CHECK(w->focus == sl);
+
+    /* Right and Left move it in tens and report each move. */
+    s_slides = 0;
+    key(TD_KEY_RIGHT, 0);
+    CHECK_EQ(td_slider_get(sl), 60);
+    CHECK_EQ(s_slides, 1);
+    key(TD_KEY_LEFT, 0);
+    key(TD_KEY_LEFT, 0);
+    CHECK_EQ(td_slider_get(sl), 40);
+    CHECK_EQ(s_slides, 3);
+
+    /* Keys the slider does not own are not eaten: Up and Down change nothing,
+     * which leaves them free for whatever else wants them. */
+    key(TD_KEY_UP, 0);
+    key(TD_KEY_DOWN, 0);
+    CHECK_EQ(td_slider_get(sl), 40);
+    CHECK_EQ(s_slides, 3);
+
+    /* It clamps at both ends, and a press at an end is consumed without being
+     * reported as a change. */
+    for (int i = 0; i < 12; i++)
+        key(TD_KEY_RIGHT, 0);
+    CHECK_EQ(td_slider_get(sl), 100);
+    const int top = s_slides;
+    key(TD_KEY_RIGHT, 0);
+    CHECK_EQ(td_slider_get(sl), 100);
+    CHECK_EQ(s_slides, top);
+
+    /* Home and End are the ends. */
+    key(TD_KEY_HOME, 0);
+    CHECK_EQ(td_slider_get(sl), 0);
+    key(TD_KEY_END, 0);
+    CHECK_EQ(td_slider_get(sl), 100);
+
+    /* td_slider_set moves it without reporting, and clamps too. */
+    const int before = s_slides;
+    td_slider_set(sl, 30);
+    CHECK_EQ(td_slider_get(sl), 30);
+    CHECK_EQ(s_slides, before);
+    td_slider_set(sl, 500);
+    CHECK_EQ(td_slider_get(sl), 100);
+    td_slider_set(sl, -20);
+    CHECK_EQ(td_slider_get(sl), 0);
+
+    /* Drawn as a level: full blocks for the filled part, light shade for the
+     * rest, and the value in the last four cells. */
+    td_slider_set(sl, 50);
+    td_wm_compose(&s_back);
+    td_rect_t r = td_widget_rect(sl);
+    const int track = r.w - 4;
+    CHECK_EQ(cell(r.x, r.y)->ch, 0x2588);
+    CHECK_EQ(cell(r.x + track / 2 - 1, r.y)->ch, 0x2588);
+    CHECK_EQ(cell(r.x + track / 2, r.y)->ch, 0x2591);
+    CHECK_EQ(cell(r.x + track + 3, r.y)->ch, '%');
+
+    /* A slider too narrow for a track still draws rather than running off the
+     * widget's own rectangle: " 50%" cut to the two columns it has. */
+    td_widget_t *narrow = td_slider(w, 0, 6, 2, 50, NULL, NULL);
+    td_wm_compose(&s_back);
+    r = td_widget_rect(narrow);
+    CHECK_EQ(cell(r.x, r.y)->ch, ' ');
+    CHECK_EQ(cell(r.x + 1, r.y)->ch, '5');
+}
+
 /* --------------------------------------------------------------- focus */
 
 static void test_focus(void)
@@ -593,6 +693,7 @@ int main(void)
     test_list();
     test_scrollbar();
     test_checkbox_button_progress();
+    test_slider();
     test_focus();
     test_msgbox();
     test_inputbox();

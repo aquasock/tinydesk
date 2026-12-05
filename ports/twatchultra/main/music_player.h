@@ -328,6 +328,24 @@ bool music_paused(void);
 
 void music_status_get(music_status_t *out);
 
+/*
+ * The player's output level, 0 to 100 percent, clamped.
+ *
+ * The percentages are LOUDNESS steps, not amplitude: a linear-in-dB law over 36
+ * dB (AUD-001), so 50 percent is a gain of about 1/8, not 1/2. 0 is a hard mute.
+ *
+ * It starts at 100, which is what the player did before this control existed, so
+ * a track is heard at full scale unless someone asks otherwise. It belongs to the
+ * player and not to sound.c's emulator control: that one resets to Mute whenever a
+ * stream opens, which is the right rule for a game and the wrong one for music.
+ *
+ * The UI drives this through td_slider(); nothing else needs to interpolate it.
+ */
+#define MUSIC_VOLUME_DEFAULT 100
+
+void music_volume_set(int pct);
+int music_volume_get(void);
+
 /* ------------------------------------------------------------- commands */
 
 bool music_player_register_commands(void);

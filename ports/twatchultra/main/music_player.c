@@ -25,6 +25,7 @@
 #include "music_player.h"
 
 #include <dirent.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -127,6 +128,78 @@ static volatile int32_t s_verdict;
  * does from these counters. */
 static volatile uint32_t s_errors;
 static volatile uint32_t s_short;
+
+/* ---------------------------------------------------------------- volume */
+
+/*
+ * THE PLAYER'S OWN VOLUME, AND WHY IT IS NOT THE EMULATOR'S.
+ *
+ * sound.c already carries a five-position volume control for the emulators
+ * (Mute/25/50/75/Max, a cubic law, applied in sound_stream_write()). It is not
+ * reused here, and the reason is structural rather than stylistic: that control
+ * gates itself with s_vol_applies and resets to Mute every time a stream opens,
+ * which is right for a game that should start silent and wrong for a track the
+ * wearer has just asked to hear. Its gain is also applied in the MONO write path,
+ * and this player does not go through that one.
+ *
+ * SO THE GAIN LIVES HERE, in the conversion loop every decoded sample already
+ * passes through exactly once. That keeps the change inside the music line: no
+ * emulator's audio moves, so the four of them do not need re-verifying by ear on
+ * account of a control they do not own.
+ *
+ * THE LAW IS AUD-001's LINEAR-IN-dB OVER 36 dB. Half of the travel is -18 dB,
+ * every tenth of the travel is 3.6 dB, and no part of the dial is dead -- which is
+ * the shape the operator rejected a -10 dB-at-half power law for, by ear, in entry
+ * 23. The percentages are therefore loudness steps and not amplitude steps: 50
+ * percent is a gain of 0.126, not 0.5.
+ *
+ * ZERO IS SILENCE. Linear-in-dB would put it at -36 dB, which AUD-001 notes is
+ * still audible on headphones; a volume control whose bottom setting can be heard
+ * is a control with no off, so 0 is a hard mute and the law covers 10 through 100.
+ *
+ * IT STARTS AT 100 AND NOT AT MUTE, which is the opposite of the emulator's rule
+ * and for the opposite reason: that rule exists so a watch that boots into a game
+ * is quiet until asked. This is a player the wearer has explicitly started, and
+ * 100 is what it did before the control existed, so the default preserves the
+ * behaviour rather than changing it.
+ */
+static volatile int s_volume_pct = 100;
+static volatile int32_t s_volume_gain_q16 = 65536;
+
+void music_volume_set(int pct)
+{
+    if (pct < 0)
+        pct = 0;
+    if (pct > 100)
+        pct = 100;
+
+    int32_t gain;
+
+    if (pct <= 0)
+    {
+        gain = 0;
+    }
+    else
+    {
+        /* 10^(-3.6 * (1 - pct/100)) held in Q16. Computed once per change, so
+         * double precision and pow() are cheap here; the bar on floating point
+         * is per-SAMPLE code (EMU-001), and the loop below is integer only. */
+        const double db = -36.0 * (1.0 - (double)pct / 100.0);
+
+        gain = (int32_t)lround(65536.0 * pow(10.0, db / 20.0));
+    }
+
+    if (gain > 65536)
+        gain = 65536;
+
+    s_volume_gain_q16 = gain;
+    s_volume_pct = pct;
+}
+
+int music_volume_get(void)
+{
+    return s_volume_pct;
+}
 
 /* The module handle's first words, copied out before the block is freed so the
  * status command can explain a failure without a diagnostic file. The console
@@ -345,9 +418,38 @@ static void play_task(void *arg)
                     break;
 
                 const size_t frames = samples / 2;
+                const int32_t gain = s_volume_gain_q16;
 
-                for (size_t i = 0; i < samples; i++)
-                    out[i] = (int16_t)(pcm[i] >> 16);
+                /*
+                 * THE GAIN IS APPLIED HERE BECAUSE THIS IS THE ONLY PLACE EVERY
+                 * SAMPLE PASSES, exactly once, already being copied.
+                 *
+                 * The two fast paths exist so the ordinary cases cost what they
+                 * did: at 100 percent the loop is the copy it always was, and at 0
+                 * the samples are zeroed without a multiply. Only the attenuated
+                 * middle pays for anything, and it pays one integer multiply per
+                 * sample -- no floating point, no new buffer, nothing allocated.
+                 *
+                 * RANGE: gain is at most 65536 and a sample at most 32767 or
+                 * -32768, so the product spans exactly int32_t. That is why this
+                 * branch is only reached below full scale, where the largest
+                 * product is 32767 * 65535 and still fits.
+                 */
+                if (gain >= 65536)
+                {
+                    for (size_t i = 0; i < samples; i++)
+                        out[i] = (int16_t)(pcm[i] >> 16);
+                }
+                else if (gain <= 0)
+                {
+                    for (size_t i = 0; i < samples; i++)
+                        out[i] = 0;
+                }
+                else
+                {
+                    for (size_t i = 0; i < samples; i++)
+                        out[i] = (int16_t)(((int32_t)(int16_t)(pcm[i] >> 16) * gain) >> 16);
+                }
 
                 const size_t got = sound_stream_write_stereo_wait(out, (int)frames,
                                                                   MODFLAC_WRITE_MS);

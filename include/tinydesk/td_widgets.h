@@ -1,6 +1,6 @@
 /*
  * td_widgets.h - the v1 widget set: label, button, checkbox, textbox, list,
- * progress bar, scrollbar, and the message box helper.
+ * progress bar, slider, scrollbar, and the message box helper.
  *
  * Widget positions are relative to the window's client area. A negative x
  * or y is measured from the right / bottom edge (y = -1 is the last row).
@@ -26,6 +26,7 @@ typedef enum
     TD_WT_PROGRESS,
     TD_WT_SCROLLBAR,
     TD_WT_TOUCHART,
+    TD_WT_SLIDER,
 } td_widget_type_t;
 
 /*
@@ -205,6 +206,34 @@ void td_checkbox_set(td_widget_t *w, bool checked);
 
 /* Progress bar. */
 void td_progress_set(td_widget_t *w, int percent);
+
+/*
+ * Slider: a horizontal control holding an integer 0..100, drawn as a filled
+ * track with the value written at its right end.
+ *
+ * IT IS FOCUSABLE, so Tab reaches it like any other control, and the arrow keys
+ * move it in steps of TD_SLIDER_STEP -- Left down, Right up, Home to 0 and End to
+ * 100, every result clamped into range. A slider that could not be reached from
+ * the keyboard would be a control only a mouse could use, which on the watch is
+ * a control nobody could use: the desktop's framebuffer is not a touch surface.
+ *
+ * THE CALLBACK IS THE SAME ONE A BUTTON TAKES and runs on every change, so the
+ * app sees each step rather than only the value it reads back later. `value` is
+ * the new percentage.
+ *
+ * `percent` is where the slider starts, clamped. It holds what the caller asked
+ * for; interpreting it (a taper law, a device register) belongs to the app, so
+ * this widget knows nothing about loudness.
+ */
+#define TD_SLIDER_STEP 10
+
+td_widget_t *td_slider(td_window_t *win, int x, int y, int width, int percent,
+                       td_widget_fn fn, void *user);
+int td_slider_get(const td_widget_t *w);
+
+/* Set the value without running the callback, for an app redrawing its own
+ * state (a device that reports a different value, say). */
+void td_slider_set(td_widget_t *w, int percent);
 
 /* List. */
 void td_list_set_count(td_widget_t *w, int count);

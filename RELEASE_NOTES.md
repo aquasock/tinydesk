@@ -7,6 +7,18 @@ embedded shell. MQTT and Modbus apps connect the desktop to real projects.
 This release is a developer preview: expect rough edges, and please report
 what breaks.
 
+## New in 0.6.0
+
+* **Slider (`td_slider()`):** a horizontal control holding an integer 0..100,
+  drawn as a filled track with its value written at the right end. It is
+  focusable, so Tab reaches it like any other widget, and Left and Right move it
+  in steps of `TD_SLIDER_STEP` (10) while Home and End jump to either extreme;
+  every result is clamped. The callback runs on each change rather than only on
+  release, so an app hears every step. `td_slider_get()` reads it back and
+  `td_slider_set()` sets it without firing the callback. It knows nothing about
+  what its number means -- a taper law, a register, a percentage of something --
+  which belongs to the app.
+
 ## New in 0.5.0
 
 * **Touch-art button (`td_touchart()`):** a control drawn as ASCII art and

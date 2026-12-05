@@ -8,9 +8,9 @@
  * size: a path line, the list with a scrollbar, then now-playing, elapsed time
  * and the message line. The departure is that the transport is not a row of
  * text buttons under the list but a band of three touch-art controls in the
- * space the list gave up; a finger on a wristwatch is the pointer, so the
- * controls are sized for one and drawn rather than labelled. What it does NOT
- * have is the progress bar; see below.
+ * space the list gave up, with a volume slider under it; a finger on a wristwatch
+ * is the pointer, so the controls are sized for one and drawn rather than
+ * labelled. What it does NOT have is the progress bar; see below.
  *
  * IT WALKS THE CARD ONE FOLDER AT A TIME. A music library is a tree, not a
  * list: the card this was written for holds 3774 audio files across 187 folders
@@ -841,6 +841,22 @@ static void on_next_click(td_widget_t *w, void *user)
     step(1);
 }
 
+/*
+ * THE VOLUME SLIDER'S CALLBACK.
+ *
+ * It does nothing but hand the new value to the player, because the widget has
+ * already redrawn itself and already shows the number -- echoing it onto the
+ * message line would be the same fact in two places, which is the shape this
+ * window keeps having to be corrected for. The status line is not touched either:
+ * it reports what the PLAYER is doing, and the volume is what the WEARER set.
+ */
+static void on_volume(td_widget_t *w, void *user)
+{
+    (void)user;
+
+    music_volume_set(td_slider_get(w));
+}
+
 static void on_tick(td_window_t *win)
 {
     (void)win;
@@ -1069,6 +1085,34 @@ static void launch(void)
                            on_play_pause, NULL);
         s_next = td_touchart(s_win, first_x + 2 * (PP_COLS + PP_GAP), by, k_art_next,
                              PP_ROWS, on_next_click, NULL);
+
+        /*
+         * THE VOLUME SLIDER SITS UNDER THE BAND, IN THE ROWS THE LIST GAVE UP.
+         *
+         * It is placed from the BAND rather than from the bottom edge on purpose:
+         * the band is what it belongs to, and anchoring it one row below the art
+         * keeps the two together whatever the client height turns out to be. The
+         * rows it needs already exist because the list was halved, so this costs
+         * the library nothing.
+         *
+         * TAB REACHES IT. The slider is the second focusable widget in this window
+         * after the list, which is the whole of what the operator asked for: Tab
+         * between the two, and the right-hand margin's Left and Right buttons --
+         * which send exactly those keys (touch.c's s_rkey) -- moving it in tens.
+         *
+         * IT IS GUARDED RATHER THAN ASSUMED. A window short enough to squeeze the
+         * band against the status line would otherwise place the slider over the
+         * now-playing text, and a control drawn on top of a label is worse than a
+         * control that is not there. The band's own placement is already accepted
+         * as fixed-size (see above); this refuses rather than overlapping.
+         */
+        const int vol_y = by + PP_ROWS + 1;
+
+        if (vol_y <= band_bottom)
+        {
+            td_label(s_win, 0, vol_y, 4, "Vol");
+            td_slider(s_win, 4, vol_y, client.w - 4, music_volume_get(), on_volume, NULL);
+        }
     }
 
     s_now = td_label(s_win, 0, -3, 0, "");
