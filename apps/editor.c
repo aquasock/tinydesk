@@ -1549,14 +1549,37 @@ static bool comp_key(uint32_t k)
 /* ---------------------------------------------------------- drawing */
 
 /* Colours for Python text and the line numbers, per theme (0 is Classic,
- * white on red; the others are dark). */
+ * white on red; the others are dark).
+ *
+ * THE THEME KINDS ARE NAMED RATHER THAN INDEXED BY `== 0`, which is what this
+ * used to be: every theme that was not Classic borrowed the Dark syntax colours.
+ * That was invisible while there were only two themes and became a wrong answer
+ * the moment a third arrived -- Amber's source view would have been full of blue
+ * keywords on a black page. Classic is the light one; the dark themes share a
+ * shape and differ only in which hue carries the keywords. */
 static uint8_t syntax_colour(int kind)
 {
     static const uint8_t classic[PYED_KINDS] = {15, 11, 14, 10, 7, 13, 15, 13};
     static const uint8_t dark[PYED_KINDS] = {252, 75, 80, 114, 244, 180, 221, 176};
+    /* Amber: the same structure as dark with the blues and greens pulled warm,
+     * so the editor belongs to the same window as the chrome around it. */
+    static const uint8_t amber[PYED_KINDS] = {252, 214, 208, 180, 244, 166, 223, 136};
+
     if (kind <= PYED_TEXT || kind >= PYED_KINDS)
         return td_theme()->input_fg;
-    return td_theme_index() == 0 ? classic[kind] : dark[kind];
+
+    if (td_theme_index() == TD_THEME_CLASSIC)
+        return classic[kind];
+    if (td_theme_index() == TD_THEME_AMBER)
+        return amber[kind];
+    return dark[kind];
+}
+
+/* True for a theme with a light background, where an error must darken rather
+ * than glow. Classic is the only one. */
+static bool theme_is_light(void)
+{
+    return td_theme_index() == TD_THEME_CLASSIC;
 }
 
 /* The bracket matching the one at or just before the cursor, or -1. */
@@ -1704,7 +1727,7 @@ static void on_draw(td_window_t *win, int w, int h)
             bool err = E.err_here && line + 1 == E.err_line;
             uint8_t fg = err ? 231 : line == cl ? syntax_colour(PYED_TEXT)
                                                 : syntax_colour(PYED_COMMENT);
-            uint8_t bg = err ? (td_theme_index() == 0 ? 9 : 124) : t->input_bg;
+            uint8_t bg = err ? (theme_is_light() ? 9 : 124) : t->input_bg;
             char num[28];
             snprintf(num, sizeof(num), "%*d ", E.gutter - 1 < 12 ? E.gutter - 1 : 12, line + 1);
             td_text(0, row, num, fg, bg, 0);
@@ -1788,7 +1811,7 @@ static void on_draw(td_window_t *win, int w, int h)
     else
         snprintf(info, room, "  ^S Save  ^Z Undo  ^Y Redo  ^F Find  ^G Line  ^C Copy  ^V Paste");
     bool err_bar = !recent && E.err_line;
-    uint8_t bfg = err_bar ? 231 : t->title_inactive_fg, bbg = err_bar ? (td_theme_index() == 0 ? 1 : 52) : t->title_inactive_bg;
+    uint8_t bfg = err_bar ? 231 : t->title_inactive_fg, bbg = err_bar ? (theme_is_light() ? 1 : 52) : t->title_inactive_bg;
     td_fill(td_rect(0, E.rows_all, w, 1), ' ', bfg, bbg);
     td_textn(0, E.rows_all, bar, w, bfg, bbg, 0);
 

@@ -626,6 +626,7 @@ td_wm.h: #define TD_START_USER_MAX 16
 td_wm.h: #define TD_MAX_ICON_PLACES 96
 td_wm.h: #define TD_THEME_CLASSIC 0
 td_wm.h: #define TD_THEME_DARK 1
+td_wm.h: #define TD_THEME_AMBER 2
 td_wm.h: #define TD_THEME_DEFAULT TD_THEME_DARK
 td_wm.h: typedef struct td_window td_window_t;
 td_wm.h: typedef struct td_widget td_widget_t;

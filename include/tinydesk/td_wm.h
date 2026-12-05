@@ -406,9 +406,10 @@ typedef struct
   /* Active theme. */
 const td_theme_t *td_theme(void);
 
-  /* Built-in themes: 0 = Classic, 1 = Dark (the default). */
+  /* Built-in themes: 0 = Classic, 1 = Dark (the default), 2 = Amber. */
 #define TD_THEME_CLASSIC 0
 #define TD_THEME_DARK    1
+#define TD_THEME_AMBER   2
 #define TD_THEME_DEFAULT TD_THEME_DARK
 int td_theme_count(void);
 const td_theme_t *td_theme_get(int index);

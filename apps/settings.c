@@ -54,7 +54,7 @@ static td_clock_prefs_t s_clock;
 static td_editor_prefs_t s_editor;
 static td_trash_prefs_t s_trash;
 static td_window_t *s_win;
-static td_widget_t *s_theme_box[2], *s_ascii, *s_icons, *s_osk_box, *s_pattern_label, *s_status;
+static td_widget_t *s_theme_btn, *s_ascii, *s_icons, *s_osk_box, *s_pattern_label, *s_status;
 static td_widget_t *s_size_btn[4];      /* desktop icons, start menu, taskbar, windows */
 static td_widget_t *s_bar_top;          /* the taskbar on the top edge */
 static td_widget_t *s_detail_btn;       /* pictures: Normal / Fine */
@@ -245,8 +245,7 @@ bool td_settings_save(void)
 static void update_labels(void)
 {
     int idx = td_theme_index();
-    td_checkbox_set(s_theme_box[0], idx == 0);
-    td_checkbox_set(s_theme_box[1], idx == 1);
+    td_widget_printf(s_theme_btn, " %.20s ", td_theme_get(idx)->name);
     td_checkbox_set(s_ascii, td_get_ascii_mode());
     td_checkbox_set(s_icons, td_desktop_icons());
     td_checkbox_set(s_osk_box, td_osk_follows_focus());
@@ -276,7 +275,23 @@ static void changed(void)
 static void on_theme(td_widget_t *w, void *user)
 {
     (void)w;
-    td_theme_set((int)(intptr_t)user);
+
+    /* A BUTTON THAT CYCLES, rather than one checkbox per theme.
+     *
+     * It was a pair of checkboxes, which meant the third theme added to
+     * src/theme.c was unreachable from this page and every further one would have
+     * needed another place to put a box in a layout with no spare rows. Cycling
+     * costs one widget of space and works for any number of themes, and it is the
+     * shape this page already uses for the desktop pattern and the four size
+     * buttons.
+     *
+     * `user` is unused now; the current index is read from the theme itself so
+     * there is no second copy of it to fall out of step. */
+    (void)user;
+
+    const int next = (td_theme_index() + 1) % td_theme_count();
+
+    td_theme_set(next);
     changed();
 }
 
@@ -475,9 +490,9 @@ static void launch(void)
     const bool narrow = td_win_client(s_win).w < 60;
 
     td_label(s_win, 1, 1, 0, "Theme");
-    s_theme_box[0] = td_checkbox(s_win, 3, 2, td_theme_get(0)->name, false, on_theme, (void *)(intptr_t)0);
-    s_theme_box[1] = td_checkbox(s_win, narrow ? 3 : 20, narrow ? 3 : 2, td_theme_get(1)->name,
-                                 false, on_theme, (void *)(intptr_t)1);
+    /* One button where two checkboxes used to be. It sits where the first box
+     * was, so nothing below it on this page moves. */
+    s_theme_btn = td_button(s_win, 3, 2, "", on_theme, NULL);
     s_ascii = td_checkbox(s_win, 1, 4, narrow ? "ASCII-only drawing"
                                               : "ASCII-only drawing (no UTF-8)",
                           false, on_ascii, NULL);

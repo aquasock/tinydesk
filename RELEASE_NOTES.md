@@ -7,6 +7,20 @@ embedded shell. MQTT and Modbus apps connect the desktop to real projects.
 This release is a developer preview: expect rough edges, and please report
 what breaks.
 
+## New in 0.7.0
+
+* **Third built-in theme, `Amber` (`TD_THEME_AMBER`):** a dark theme whose chrome
+  is amber rather than blue, and whose desktop is true black. On an AMOLED panel a
+  black pixel is a pixel that is off, so the desktop costs no power; window bodies
+  stay a near-black grey so a window still separates from what it floats on. Every
+  bright-amber fill carries black text and every dark fill carries white, because
+  white on amber is unreadable — that rule is inverted from Dark rather than
+  copied.
+* **The Settings theme control cycles** instead of offering one checkbox per
+  theme, so a theme added to `theme.c` is reachable without a layout change. The
+  editor's syntax colours are now selected by theme name rather than by
+  "is it Classic", which had every non-Classic theme borrowing Dark's palette.
+
 ## New in 0.6.0
 
 * **Slider (`td_slider()`):** a horizontal control holding an integer 0..100,

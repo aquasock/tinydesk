@@ -80,6 +80,64 @@ static const td_theme_t s_themes[] = {
         .close_hover_fg = 231,
         .close_hover_bg = 160,
     },
+
+    /*
+     * AMBER, for a dark display that is not blue.
+     *
+     * THE DESKTOP IS TRUE BLACK AND THAT IS THE POINT ON THIS PANEL. It is an
+     * AMOLED, where a black pixel is a pixel that is switched off -- so #000000
+     * costs no power and sits deeper than the #1C1C1C the Dark theme uses. The
+     * window bodies stay a near-black grey so that a window still separates from
+     * the desktop it floats on, which is the one thing true black would otherwise
+     * flatten.
+     *
+     * EVERY FILL THAT IS BRIGHT AMBER CARRIES BLACK TEXT, and every fill that is
+     * dark carries white. Amber is a bright hue and white on it is unreadable, so
+     * the rule is inverted from the Dark theme rather than copied: titles,
+     * selections and menu highlights are amber fills with black lettering, while
+     * the focused-widget fill and the active taskbar button use a darker burnt
+     * orange so the highlight does not shout on a screen this small.
+     *
+     * THE RED STAYS RED. close_hover_bg is the one place a colour means something
+     * rather than decorating, and a close button that turns amber would read as a
+     * normal control.
+     */
+    {
+        .name = "Amber",
+        .desktop_fg = 94,             /* #875F00, dim amber pattern on black */
+        .desktop_bg = 16,             /* #000000, true black: the pixel is off */
+        .win_fg = 252,
+        .win_bg = 233,                /* #121212, near-black body */
+        .frame_fg = 240,
+        .frame_active_fg = 214,       /* #FFAF00 */
+        .title_fg = 16,               /* black on amber */
+        .title_bg = 214,
+        .title_inactive_fg = 246,
+        .title_inactive_bg = 238,
+        .button_fg = 252,
+        .button_bg = 239,
+        .focus_fg = 16,
+        .focus_bg = 166,              /* #D75F00, burnt orange, quieter */
+        .input_fg = 252,
+        .input_bg = 233,
+        .select_fg = 16,
+        .select_bg = 214,
+        .shadow_fg = 236,
+        .shadow_bg = 234,             /* visible against a black desktop */
+        .taskbar_fg = 250,
+        .taskbar_bg = 233,
+        .taskbar_active_fg = 16,
+        .taskbar_active_bg = 166,
+        .menu_fg = 252,
+        .menu_bg = 238,
+        .menu_select_fg = 16,
+        .menu_select_bg = 214,
+        .accent = 214,                /* #FFAF00: progress + volume fill */
+        .dim = 244,
+        .icon_fg = 252,
+        .close_hover_fg = 231,
+        .close_hover_bg = 160,
+    },
 };
 
 #define THEME_COUNT ((int)(sizeof(s_themes) / sizeof(s_themes[0])))
