@@ -201,7 +201,7 @@ typedef struct
     int scale;
 } sb_field_t;
 
-#define SB_NFIELDS     2                            /* date, clock            */
+#define SB_NFIELDS     3                            /* date, clock, battery   */
 
 /* The extent of the last paint, in glass columns, so a field that MOVED can be
  * erased where it used to be. See sb_paint() for why this exists -- its absence
@@ -457,8 +457,9 @@ static int sb_build(sb_field_t f[SB_NFIELDS], int64_t *minute_out)
 
     *minute_out = 0;
 
-    f[0].scale = SB_SCALE;
-    f[1].scale = SB_SCALE;
+    f[0].scale = SB_SCALE;          /* an APP'S TEXT uses this, and it is scale 2 */
+    f[1].scale = SB_SCALE;          /* the clock, at the size the strip was accepted at */
+    f[2].scale = 1;                 /* the battery, framebuffer size by request   */
 
     /*
      * AN APP THAT HAS TAKEN THE STRIP REPLACES THE WHOLE LINE, and this is the
@@ -503,8 +504,22 @@ static int sb_build(sb_field_t f[SB_NFIELDS], int64_t *minute_out)
         *minute_out = local / 60;
     }
 
+    /* THE DATE DROPS TO SCALE 1 HERE, not above, because f[0] belongs to an app
+     * while an app holds the strip and those texts have always been scale 2.
+     * Shrinking f[0] before the check above would have quietly made every app's
+     * strip text smaller -- the Tamagotchi's included -- as a side effect of a
+     * change that was not about it at all. */
+    f[0].scale = 1;
     sb_date(f[0].text, sizeof(f[0].text), p, ok, mo, d);
     sb_clock(f[1].text, sizeof(f[1].text), p, ok, h, mi);
+
+    /* STATIC PLACEHOLDER, and that is the point of this cycle: it is four
+     * characters at scale 1 so the operator can see whether a small figure to
+     * the right of the clock reads as part of the strip or as a stray mark. It
+     * is NOT wired to the gauge yet -- doing so means calling
+     * board_battery_read() from this task, and that is the second half of the
+     * work once the shape is accepted. */
+    snprintf(f[2].text, sizeof(f[2].text), "100%%");
 
     return SB_NFIELDS;
 }
@@ -779,11 +794,28 @@ static void sb_task(void *arg)
         sb_layout(f, nf, left, top);
 
         /* THE KEY CARRIES WHICH MODE BUILT IT, so taking the strip and giving it
-         * back repaint even when the text happens to be the same length. */
-        if (nf == 1)
-            snprintf(key, sizeof(key), "app|%s", f[0].text);
-        else
-            snprintf(key, sizeof(key), "%s|%s", f[0].text, f[1].text);
+         * back repaint even when the text happens to be the same length. EVERY
+         * FIELD IS IN THE KEY, not just the first two: the battery is static
+         * today, but a field left out of the key is a field that cannot change
+         * without the strip going stale, and the next cycle wires it to the
+         * gauge. */
+        {
+            int kpos = 0;
+
+            key[0] = '\0';
+            for (int i = 0; i < nf; i++)
+            {
+                if (kpos >= (int)sizeof(key) - 1)
+                    break;
+                kpos += snprintf(key + kpos, sizeof(key) - (size_t)kpos, "%s%s",
+                                 i ? "|" : "", f[i].text);
+                if (kpos < 0 || kpos >= (int)sizeof(key))
+                {
+                    key[sizeof(key) - 1] = '\0';
+                    break;
+                }
+            }
+        }
 
         if (minute != last_minute || strcmp(key, s_shown) != 0)
         {
