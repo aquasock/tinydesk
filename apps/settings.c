@@ -555,8 +555,17 @@ static void launch(void)
 
     td_label(s_win, 1, 1, 0, "Theme");
     /* One button where two checkboxes used to be. It sits where the first box
-     * was, so nothing below it on this page moves. */
-    s_theme_btn = td_button(s_win, 3, 2, "", on_theme, NULL);
+     * was, so nothing below it on this page moves.
+     *
+     * THE COLUMN IS 10, NOT 3, AND NOT CONDITIONAL ON `narrow`. A checkbox was
+     * safe at column 3 because its caption was fixed; a BUTTON resizes itself to
+     * its caption plus four and is centred on nothing, so at column 3 under a
+     * label at column 1 it covered the label's last three letters -- "Theme"
+     * read as "Th". This window's client is 44 columns, so `narrow` is true here
+     * and the old conditional placed it at 3 every time. Ten clears any label a
+     * five-letter word makes at column 1 and leaves room for the longest theme
+     * name ("Classic" makes the button 13 wide, ending at column 22). */
+    s_theme_btn = td_button(s_win, 10, 2, "", on_theme, NULL);
 
     /* THE BOARD'S MARGIN COLOURS, directly under the theme they sit beside.
      *
@@ -567,7 +576,7 @@ static void launch(void)
         td_sysinfo()->margin->count() > 0)
     {
         td_label(s_win, 1, 3, 0, "Edges");
-        s_margin_btn = td_button(s_win, narrow ? 3 : 10, 3, "", on_margin, NULL);
+        s_margin_btn = td_button(s_win, 10, 3, "", on_margin, NULL);
     }
     s_ascii = td_checkbox(s_win, 1, 4, narrow ? "ASCII-only drawing"
                                               : "ASCII-only drawing (no UTF-8)",

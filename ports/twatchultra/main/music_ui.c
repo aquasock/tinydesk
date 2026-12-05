@@ -1306,9 +1306,23 @@ static void launch(void)
         {
             td_widget_t *clocks[3];
 
+            /*
+             * THE TOTAL SITS ONE COLUMN RIGHT OF ITS CELL, by request.
+             *
+             * It is still centred in its own eight columns, just shifted one; at
+             * eight columns wide and up to eight characters there is exactly no
+             * slack, so this moves the window rather than the text inside it. The
+             * gap to the remaining time closes from four columns to three and the
+             * gap to elapsed opens from four to five, which is the visual effect
+             * asked for: the middle clock sits a little closer to the one on its
+             * right.
+             */
+            const int total_nudge = 1;
+
             clocks[0] = s_elapsed = td_label(s_win, first_x, clock_y, PP_COLS, "");
-            clocks[1] = s_total = td_label(s_win, first_x + PP_COLS + PP_GAP, clock_y,
-                                           PP_COLS, "");
+            clocks[1] = s_total = td_label(s_win,
+                                           first_x + PP_COLS + PP_GAP + total_nudge,
+                                           clock_y, PP_COLS, "");
             clocks[2] = s_remaining = td_label(s_win, first_x + 2 * (PP_COLS + PP_GAP),
                                                clock_y, PP_COLS, "");
 
