@@ -960,9 +960,147 @@ static void port_app_register(const td_app_t *app)
                  app->name, before, TD_MAX_APPS);
 }
 
+/*
+ * THE MARGIN BUTTON COLOURS, AS NAMED PRESETS THE BOARD OWNS.
+ *
+ * The three columns and the bottom strip are pixels outside the desktop's
+ * framebuffer, painted straight to the panel in RGB565, so a desktop theme
+ * cannot describe them -- that is why this lives here and not in `src/theme.c`.
+ * The desktop shows a Settings control for them and knows nothing else about
+ * them.
+ *
+ * A PRESET, NOT THREE COLOUR WHEELS, because the values have to agree: a face,
+ * a border that reads as a border against that face, and a label that reads
+ * against both. Independently chosen colours would let a wearer build a
+ * combination that cannot be read, and the person least able to fix it would be
+ * the one looking at it.
+ *
+ * THE FIRST PRESET IS THE SHIPPED DEFAULT, unchanged: `Slate` is the dark grey
+ * face with the violet border the operator saw on the glass and asked to keep,
+ * and its label is 0, which means "the terminal's own green" rather than a
+ * colour of its own.
+ */
+typedef struct
+{
+    const char *name;
+    uint16_t fill, edge, label;   /* RGB565; label 0 keeps the terminal's green */
+} margin_preset_t;
+
+static const margin_preset_t s_margin_presets[] = {
+    { "Slate", 0x10A2, 0x58CB, 0 },        /* dark grey face, violet border  */
+    { "Amber", 0x3901, 0xFD60, 0xFF15 },   /* dark brown, amber border, cream */
+};
+
+#define MARGIN_PRESET_N \
+    ((int)(sizeof(s_margin_presets) / sizeof(s_margin_presets[0])))
+
+/* Which preset is showing. Kept in RAM as well as on the card so a `get` costs
+ * nothing and a `set` does not have to re-read the file to answer. */
+static int s_margin_ix;
+
+#define MARGIN_FILE "/.tdsh_margins"
+
+static void margin_path(char *out, size_t cap)
+{
+    snprintf(out, cap, "%.150s" MARGIN_FILE, td_session_home());
+}
+
+/* Apply a preset to the glass. Out of range does nothing rather than clamping,
+ * because a caller that passed 7 asked for something that does not exist. */
+static void margin_apply(int ix)
+{
+    if (ix < 0 || ix >= MARGIN_PRESET_N)
+        return;
+
+    s_margin_ix = ix;
+    display_margin_colours_set(s_margin_presets[ix].fill, s_margin_presets[ix].edge,
+                               s_margin_presets[ix].label);
+}
+
+/* Read the stored choice and apply it. A missing or unreadable file leaves the
+ * default showing, which is the same thing an untouched watch does. */
+static void margin_apply_saved(void)
+{
+    char path[200];
+
+    margin_path(path, sizeof(path));
+
+    FILE *f = fopen(path, "r");
+
+    if (!f)
+        return;
+
+    int ix = -1;
+    const int got = fscanf(f, "%d", &ix);
+
+    fclose(f);
+
+    if (got == 1 && ix >= 0 && ix < MARGIN_PRESET_N)
+        margin_apply(ix);
+}
+
+static int margin_count(void)
+{
+    return MARGIN_PRESET_N;
+}
+
+static const char *margin_name(int index)
+{
+    return index >= 0 && index < MARGIN_PRESET_N ? s_margin_presets[index].name : NULL;
+}
+
+static int margin_get(void)
+{
+    return s_margin_ix;
+}
+
+static bool margin_set(int index)
+{
+    if (index < 0 || index >= MARGIN_PRESET_N)
+        return false;
+
+    margin_apply(index);           /* the glass first: it is what was asked for */
+
+    char path[200];
+
+    margin_path(path, sizeof(path));
+
+    FILE *f = fopen(path, "w");
+
+    if (!f)
+        return false;              /* applied, not remembered -- see the header */
+
+    const int wrote = fprintf(f, "%d\n", index);
+
+    fclose(f);
+
+    return wrote > 0;
+}
+
+static const td_margin_ops_t s_margin_ops = {
+    margin_count,
+    margin_name,
+    margin_get,
+    margin_set,
+};
+
+const td_margin_ops_t *board_margin_ops(void)
+{
+    return &s_margin_ops;
+}
+
 void board_apps_register(void)
 {
     music_ui_register();
+
+    /* THE STORED MARGIN COLOURS ARE APPLIED HERE, not during board start-up.
+     *
+     * This hook runs after td_apps_register_all(), which ends by calling
+     * td_session_init() -- so the session home is known by now, and the panel is
+     * up because board start-up already ran. Applying it any earlier would read
+     * an empty home and silently do nothing, which is the failure mode that makes
+     * a saved setting look broken. */
+    margin_apply_saved();
 
     /* Registration order is start-menu order, and this hook runs after the
      * built-in apps, so these sit at the end beside Music and the user's own

@@ -54,7 +54,7 @@ static td_clock_prefs_t s_clock;
 static td_editor_prefs_t s_editor;
 static td_trash_prefs_t s_trash;
 static td_window_t *s_win;
-static td_widget_t *s_theme_btn, *s_ascii, *s_icons, *s_osk_box, *s_pattern_label, *s_status;
+static td_widget_t *s_theme_btn, *s_margin_btn, *s_ascii, *s_icons, *s_osk_box, *s_pattern_label, *s_status;
 static td_widget_t *s_size_btn[4];      /* desktop icons, start menu, taskbar, windows */
 static td_widget_t *s_bar_top;          /* the taskbar on the top edge */
 static td_widget_t *s_detail_btn;       /* pictures: Normal / Fine */
@@ -246,6 +246,17 @@ static void update_labels(void)
 {
     int idx = td_theme_index();
     td_widget_printf(s_theme_btn, " %.20s ", td_theme_get(idx)->name);
+
+    /* The board's own on-glass controls, when it has any. Absent on a board whose
+     * margins are the desktop's, so this is a NULL test rather than a
+     * compile-time choice. */
+    if (s_margin_btn)
+    {
+        const td_margin_ops_t *m = td_sysinfo()->margin;
+        const char *name = m && m->name ? m->name(m->get()) : NULL;
+
+        td_widget_printf(s_margin_btn, " %.20s ", name ? name : "");
+    }
     td_checkbox_set(s_ascii, td_get_ascii_mode());
     td_checkbox_set(s_icons, td_desktop_icons());
     td_checkbox_set(s_osk_box, td_osk_follows_focus());
@@ -270,6 +281,39 @@ static void changed(void)
         td_widget_printf(s_status, "Saved for %.24s.", td_session_user());
     else
         td_widget_set_text(s_status, "Saving is not available here.");
+}
+
+static void on_margin(td_widget_t *w, void *user)
+{
+    (void)w;
+    (void)user;
+
+    const td_margin_ops_t *m = td_sysinfo()->margin;
+
+    if (!m || !m->count || !m->set || !m->get)
+        return;
+
+    const int n = m->count();
+
+    if (n <= 0)
+        return;
+
+    /* CYCLES, like the theme button above it, and for the same reason: a board
+     * adds a preset by adding a row to its own table, and this page must not
+     * need a layout change to reach it. */
+    if (m->set((m->get() + 1) % n))
+    {
+        update_labels();
+        td_widget_printf(s_status, "Saved for %.24s.", td_session_user());
+    }
+    else
+    {
+        /* The colour went on the glass and was not remembered -- say which, so
+         * a wearer who sees it change and then revert after a reboot is not left
+         * guessing. */
+        update_labels();
+        td_widget_set_text(s_status, "Changed, but could not be saved here.");
+    }
 }
 
 static void on_theme(td_widget_t *w, void *user)
@@ -454,6 +498,26 @@ static void on_close(td_window_t *win)
 {
     (void)win;
     s_win = NULL;
+
+    /* EVERY WIDGET HANDLE GOES WITH THE WINDOW. This page had never cleared any
+     * of them: `update_labels()` and the handlers behind every control test
+     * these pointers for NULL and then write through them, so a closed window
+     * left all of them aimed at freed widgets. Nothing had crashed because every
+     * caller runs while the window is open, which is the same "waits for a second
+     * caller" shape that the Music window's progress bar turned out to have --
+     * worth fixing in both places rather than leaving the next one to find. */
+    s_theme_btn = NULL;
+    s_margin_btn = NULL;
+    s_ascii = NULL;
+    s_icons = NULL;
+    s_osk_box = NULL;
+    s_pattern_label = NULL;
+    s_status = NULL;
+    s_bar_top = NULL;
+    s_detail_btn = NULL;
+
+    for (int i = 0; i < 4; i++)
+        s_size_btn[i] = NULL;
 }
 
 static void launch(void)
@@ -493,6 +557,18 @@ static void launch(void)
     /* One button where two checkboxes used to be. It sits where the first box
      * was, so nothing below it on this page moves. */
     s_theme_btn = td_button(s_win, 3, 2, "", on_theme, NULL);
+
+    /* THE BOARD'S MARGIN COLOURS, directly under the theme they sit beside.
+     *
+     * The label names what the control does rather than what it is, because
+     * "Margin" alone would not say whether it moved them, hid them or coloured
+     * them, and this page has room for one word. */
+    if (td_sysinfo()->margin && td_sysinfo()->margin->count &&
+        td_sysinfo()->margin->count() > 0)
+    {
+        td_label(s_win, 1, 3, 0, "Edges");
+        s_margin_btn = td_button(s_win, narrow ? 3 : 10, 3, "", on_margin, NULL);
+    }
     s_ascii = td_checkbox(s_win, 1, 4, narrow ? "ASCII-only drawing"
                                               : "ASCII-only drawing (no UTF-8)",
                           false, on_ascii, NULL);

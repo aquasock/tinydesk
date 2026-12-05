@@ -427,6 +427,14 @@ __attribute__((weak)) const td_usb_ops_t *board_usb_ops(void)
     return NULL;
 }
 
+/* The colours this board paints its own on-glass controls in, for the Settings
+ * control that cycles them. NULL by default: a board whose controls are the
+ * desktop's own has nothing to offer, and Settings shows no control. */
+__attribute__((weak)) const td_margin_ops_t *board_margin_ops(void)
+{
+    return NULL;
+}
+
   /* What a BEL means on this board. The weak default does nothing, so a board
  * with no speaker ignores BEL the way every terminal does. */
 __attribute__((weak)) void board_bell(void)
@@ -1074,6 +1082,7 @@ void app_main(void)
         s_info.imu = imu_ops ? imu_ops() : NULL;
     }
     s_info.usb = board_usb_ops();               /* the USB page in Settings, where the port can switch */
+    s_info.margin = board_margin_ops();         /* margin button colours, where the board has them */
     s_info.mouse = hid_input_mouse_ops();       /* the Mouse and Keyboard apps, when either is on */
     s_info.keyboard = hid_input_keyboard_ops();
 

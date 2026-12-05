@@ -216,6 +216,36 @@ typedef struct
     const char *(*layout_name)(int i);
 } td_keyboard_ops_t;
 
+    /* -------------------------------------------------- on-glass controls */
+
+/*
+ * The colours a board paints its own controls on the glass in, where those
+ * controls live outside the desktop's framebuffer -- this port's two margin
+ * columns and its bottom strip.
+ *
+ * A NAMED PRESET RATHER THAN A COLOUR PICKER, because the three values have to
+ * agree with each other: a face, a border that reads as a border against that
+ * face, and a label that reads against both. Handing an app three independent
+ * colour wheels would let it build a combination that cannot be read, so the
+ * presets belong to the board that knows what its own glass looks like.
+ *
+ * The board chooses how many presets to offer; Settings cycles through them by
+ * name, which is the same control it uses for the desktop theme.
+ */
+typedef struct
+{
+      /* How many presets the board offers. 0 or absent: no setting. */
+    int (*count)(void);
+      /* A preset's name, e.g. "Slate" or "Amber". NULL out of range. */
+    const char *(*name)(int index);
+      /* The preset in use. */
+    int (*get)(void);
+      /* Change it. False when the board could not store the choice; the
+     * colour itself may still have been applied, so a caller should not treat
+     * false as "nothing happened" -- it means "not remembered". */
+    bool (*set)(int index);
+} td_margin_ops_t;
+
     /* --------------------------------------------------------------- drives */
 
 typedef struct
@@ -944,6 +974,24 @@ typedef struct
         /* Optional: the USB-C port's role and host-mode devices (the USB page in
      * Settings). NULL on a board without a switchable port; see td_usb_ops_t. */
     const td_usb_ops_t *usb;
+
+        /* Optional: the colours the board paints its own on-glass controls in
+     * (this port's margin columns and bottom strip). NULL: the board has no
+     * such controls, and Settings shows no control for them.
+     *
+     * THE COLOURS ARE THE BOARD'S, NOT THE DESKTOP'S, which is why this is an
+     * ops hook rather than a field on td_theme_t: the margins are drawn by the
+     * port's painter straight to the panel in RGB565, outside the desktop's
+     * 256-colour index space, so a theme cannot describe them and a board with no
+     * margins must not be offered a setting for them.
+     *
+     * IT IS THE LAST MEMBER FOR A REASON. Appending keeps every existing offset
+     * where it was, so a translation unit compiled against an older header still
+     * agrees with the library about where `imu`, `usb` and the rest live. Adding
+     * a field in the middle silently shifts everything after it, and the symptom
+     * is not a crash -- it is a member reading as NULL, which looks like a port
+     * forgetting to fill it in. */
+    const td_margin_ops_t *margin;
 } td_sysinfo_t;
 
     /* Install / read the port's sysinfo (never NULL; unset members are NULL). */

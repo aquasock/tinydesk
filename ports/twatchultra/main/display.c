@@ -1186,13 +1186,29 @@ static void panel_fill(uint16_t colour)
  * the point while the buttons were images; now that they are labelled and
  * pressable, a lit-up green frame competes with the desktop it frames.
  */
-#define COL_FILL  0x10A2         /* RGB565(2,5,2):     dark grey, ~8% */
+#define COL_FILL_DEFAULT  0x10A2   /* RGB565(2,5,2):     dark grey, ~8% */
 /* NOT A NEUTRAL GREY, and the constant says so rather than the comment. A grey
  * needs R and B equal to G; this packs to R=11, G=6, B=11, which is a violet.
  * It was meant to be 0x5ACB, G=22, and the operator saw the colour on the glass
  * and asked to keep it -- so it is recorded as what it is instead of being
  * quietly corrected. The neutral equivalent is one constant away. */
-#define COL_EDGE  0x58CB         /* RGB565(11,6,11): violet, ~35% */
+#define COL_EDGE_DEFAULT  0x58CB   /* RGB565(11,6,11): violet, ~35% */
+
+/*
+ * THE COLOURS ARE NOW VARIABLES WITH THESE AS THEIR DEFAULTS, so a preset can be
+ * chosen from Settings without recompiling. The values above are unchanged and
+ * remain the default, which is why a board that never sets one looks exactly as
+ * it did before.
+ *
+ * THE LABEL COLOUR IS NOT A VARIABLE OF ITS OWN. It comes from the terminal's
+ * ANSI palette through label_fg(), so a preset that wants a different label
+ * colour overrides that function's answer rather than duplicating the idea of
+ * "the label colour" in two places.
+ */
+static uint16_t s_col_fill = COL_FILL_DEFAULT;
+static uint16_t s_col_edge = COL_EDGE_DEFAULT;
+static bool s_label_override;
+static uint16_t s_label_col;
 #define BTN_BORDER 2
 
 /* Which corners of a button are rounded.
@@ -1280,10 +1296,10 @@ static uint16_t button_pixel(int x, int y, int x0, int y0, int x1, int y1, corne
     if (!button_has(x, y, x0, y0, x1, y1, BTN_RADIUS, c))
         return 0x0000;
     if (x1 - x0 + 1 <= 2 * b || y1 - y0 + 1 <= 2 * b)
-        return COL_FILL;                 /* too small to border; no button is */
+        return s_col_fill;                 /* too small to border; no button is */
     if (!button_has(x, y, x0 + b, y0 + b, x1 - b, y1 - b, r < 0 ? 0 : r, c))
-        return COL_EDGE;
-    return COL_FILL;
+        return s_col_edge;
+    return s_col_fill;
 }
 
 /* Stream the band just filled in s_tx, continuing the window the caller opened.
@@ -1342,7 +1358,7 @@ static void push_band(bool *first, size_t npix)
 
 static inline uint16_t label_fg(void)
 {
-    return s_palette[LABEL_ANSI];
+    return s_label_override ? s_label_col : s_palette[LABEL_ANSI];
 }
 
 /* A label, decoded once.
@@ -1665,7 +1681,7 @@ static void paint_buttons(void)
                          * into the border: the label is centred well inside the
                          * inset shape, but the gate is what makes that a rule
                          * rather than a coincidence of the font's size. */
-                        if (c == COL_FILL && label_bit(&label[s], x, yy))
+                        if (c == s_col_fill && label_bit(&label[s], x, yy))
                             c = label_fg();
                         break;
                     }
@@ -1967,7 +1983,7 @@ static void paint_column_range(int x0, int x1, bool desk_right, label_rot_t rot,
                          * border, and an empty label -- the reserved slot on the
                          * right, the whole of the left column for now -- is a
                          * no-op rather than a special case. */
-                        if (c == COL_FILL && label_bit(&label[s], x, yy))
+                        if (c == s_col_fill && label_bit(&label[s], x, yy))
                             c = label_fg();
                         break;
                     }
@@ -2354,9 +2370,43 @@ bool display_panel_rows(int cx, int cy, int w, int h, display_row_fn fn)
  */
 void display_margin_colours(uint16_t *fill, uint16_t *edge, uint16_t *label)
 {
-    if (fill)  *fill  = COL_FILL;
-    if (edge)  *edge  = COL_EDGE;
+    if (fill)  *fill  = s_col_fill;
+    if (edge)  *edge  = s_col_edge;
     if (label) *label = label_fg();
+}
+
+/*
+ * Set the colours the margin buttons are painted with, and repaint them.
+ *
+ * THE REPAINT IS THE POINT. These are pixels outside the framebuffer, so the
+ * desktop's own invalidate-and-compose does not touch them: without this the new
+ * colours would not appear until something else happened to redraw a margin,
+ * which on a still screen is never. The columns and the strip are repainted
+ * whole rather than diffed, because there are three of them and a partial repaint
+ * that got a corner wrong would be a fault nobody could see later.
+ *
+ * `label` of 0 means "keep the terminal's own label colour" rather than black --
+ * a preset that wants the existing green passes 0 and gets it, since green is
+ * index 2 of the palette and 0 would be a real colour choice that happens to
+ * pack to the same word as "unset".
+ */
+void display_margin_colours_set(uint16_t fill, uint16_t edge, uint16_t label)
+{
+    s_col_fill = fill;
+    s_col_edge = edge;
+    s_label_override = label != 0;
+    s_label_col = label;
+
+    /* paint_margins() DIRECTLY, not display_margins_set(): that one returns
+     * early when the mode is unchanged, which it always is here, so going
+     * through it would set the colours and repaint nothing. The lock is taken
+     * because the painter runs from other tasks. */
+    if (s_fb)
+    {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        paint_margins();
+        xSemaphoreGive(s_lock);
+    }
 }
 
 /*

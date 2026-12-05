@@ -337,6 +337,18 @@ void display_margin_btn_label(int index, const char *text);
 void display_margin_colours(uint16_t *fill, uint16_t *edge, uint16_t *label);
 
 /*
+ * Set those colours, in RGB565, and repaint the margins at once.
+ *
+ * `label` of 0 keeps the terminal's own label colour; any other value replaces
+ * it. The painter redraws whole columns rather than diffing, so this is safe to
+ * call from the desktop's task but not from an interrupt.
+ *
+ * The values are raw RGB565 rather than palette indices because the margins are
+ * drawn straight to the panel, outside the framebuffer's 256-colour space.
+ */
+void display_margin_colours_set(uint16_t fill, uint16_t edge, uint16_t label);
+
+/*
  * Remove or restore a slot's button graphic. col is 0 left, 1 right, 2 bottom
  * strip. With on == false the slot paints black and only its label appears.
  * Same sole-writer requirement as display_margins_set().

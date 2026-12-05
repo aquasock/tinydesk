@@ -7,6 +7,21 @@ embedded shell. MQTT and Modbus apps connect the desktop to real projects.
 This release is a developer preview: expect rough edges, and please report
 what breaks.
 
+## New in 0.8.0
+
+* **Margin button colours (`td_margin_ops_t`):** a board can now offer named
+  colour presets for its own on-glass controls — the buttons some ports paint in
+  the glass around the framebuffer, which no desktop theme can describe because
+  they are RGB565 pixels written straight to the panel rather than palette
+  indices in the framebuffer. Settings shows a control that cycles them when the
+  board supplies one, and hides it otherwise. A preset rather than three colour
+  wheels, because a face, a border and a label have to agree with each other or
+  the result cannot be read.
+
+  The field is **appended** to `td_sysinfo_t` rather than inserted: adding one in
+  the middle shifts every member after it, and the symptom is a member reading as
+  NULL rather than a crash.
+
 ## New in 0.7.0
 
 * **Third built-in theme, `Amber` (`TD_THEME_AMBER`):** a dark theme whose chrome
