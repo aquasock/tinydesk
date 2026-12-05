@@ -1,12 +1,16 @@
 /*
- * music_ui.c - the Music window: a folder browser, and the transport under it.
+ * music_ui.c - the Music window: a folder browser, with the transport in a band.
  *
- * THE LAYOUT IS TINYPHOSPHOR'S, SHRUNK. That player is the reference for how a
- * music app should read on a small screen -- the library fills the window, the
- * track it is on and its time sit just above a row of transport buttons, and
- * the buttons never move -- so this is the same shape at watch size: a path
- * line, the list with a scrollbar, then now-playing, elapsed time and the
- * transport. What it does NOT have is the progress bar; see below.
+ * THE LAYOUT IS TINYPHOSPHOR'S, SHRUNK, WITH ONE DEPARTURE. That player is the
+ * reference for how a music app should read on a small screen -- the library
+ * fills the window, the track it is on and its time sit just above the
+ * transport, and the controls never move -- so this is the same shape at watch
+ * size: a path line, the list with a scrollbar, then now-playing, elapsed time
+ * and the message line. The departure is that the transport is not a row of
+ * text buttons under the list but a band of three touch-art controls in the
+ * space the list gave up; a finger on a wristwatch is the pointer, so the
+ * controls are sized for one and drawn rather than labelled. What it does NOT
+ * have is the progress bar; see below.
  *
  * IT WALKS THE CARD ONE FOLDER AT A TIME. A music library is a tree, not a
  * list: the card this was written for holds 3774 audio files across 187 folders
@@ -65,11 +69,13 @@
 
 /*
  * WHAT THE LIST DOES NOT GET. Above it: the path line (1 row) -- the list starts
- * at row 1. Below it: now-playing, status, the transport and the message line,
- * anchored to the bottom edge and unchanged by this.
+ * at row 1. Below it: now-playing, status and the message line, anchored to the
+ * bottom edge and unchanged by this. The transport is NOT counted here because
+ * it does not live below the list: it is the band in the space the list itself
+ * leaves, so counting it would reserve a row nothing occupies.
  */
 #define LIST_ROWS_ABOVE 1
-#define LIST_ROWS_BELOW 4
+#define LIST_ROWS_BELOW 3
 
 /*
  * Where music is looked for, in order.
@@ -497,16 +503,6 @@ static void on_play(td_widget_t *w, void *user)
     show_status();
 }
 
-static void on_stop(td_widget_t *w, void *user)
-{
-    (void)w;
-    (void)user;
-
-    music_stop();
-    td_widget_printf(s_message, "stopping");
-    show_status();
-}
-
 /* The next row after `from` that is a FILE, or -1 when the folder has none
  * further on. Folders are skipped rather than played, which is what makes Next
  * mean "the next track of this album" instead of "descend into the next CD". */
@@ -585,20 +581,6 @@ static void step(int direction)
             s_play_row = sel;
     }
     show_status();
-}
-
-static void on_prev(td_widget_t *w, void *user)
-{
-    (void)w;
-    (void)user;
-    step(-1);
-}
-
-static void on_next(td_widget_t *w, void *user)
-{
-    (void)w;
-    (void)user;
-    step(1);
 }
 
 /* Strip the last component from a path in place. "/sd/a/b" becomes "/sd/a",
@@ -809,8 +791,9 @@ static void show_pp(void)
  * PRESSING THE BUTTON DOES WHAT IT SHOWS: hold a running track, resume a held
  * one, and start the selected row when there is nothing to hold or resume.
  *
- * The last case is the transport's existing Play, reused rather than copied, so
- * "no track selected" and "that is a folder" say what they always said.
+ * The last case calls on_play(), the same function Enter uses on a highlighted
+ * row, rather than reimplementing it, so "no track selected" and "that is a
+ * folder" say what they always said. One start path, not two.
  */
 static void on_play_pause(td_widget_t *w, void *user)
 {
@@ -1010,14 +993,14 @@ static void launch(void)
      * "-12" would be half of one particular size and wrong on the next.
      *
      * THE FLOOR OF THREE ROWS is the smallest list worth scrolling; below that
-     * the path line and the transport would be fighting over the window, and a
+     * the path line and the band would be fighting over the window, and a
      * window that small is not one this app is designed for.
      */
     {
         const td_rect_t client = td_win_client(s_win);
 
         /* Rows 0 and 1 are the path line and the list's first row; the bottom
-         * four are now-playing, status, transport and the message line. */
+         * three are now-playing, status and the message line. */
         const int available = client.h - LIST_ROWS_ABOVE - LIST_ROWS_BELOW;
         int rows = available > 0 ? available / 2 : 0;
 
@@ -1031,24 +1014,25 @@ static void launch(void)
         td_scrollbar(s_win, -1, LIST_ROWS_ABOVE, rows, s_list);
 
         /*
-         * THE PLAY/PAUSE BUTTON, CENTRED IN WHAT THE LIST LEFT BEHIND.
+         * THE PLAY/PAUSE BAND, CENTRED IN WHAT THE LIST LEFT BEHIND.
          *
          * The band between the list and the now-playing line is the space the
-         * library gave up when its rows were halved, and the transport's one
-         * frequently-wanted control belongs in it rather than in the row of
-         * four along the bottom.
+         * library gave up when its rows were halved, and the transport belongs
+         * there rather than in a row of text along the bottom. Three controls
+         * live in it now -- previous, play/pause, next -- and the row of four
+         * that used to sit below is retired.
          *
-         * CENTRED, AND THAT IS ALL IT IS FOR NOW: the operator asked for it in
-         * the middle of the empty space with nothing beside it. A transport
-         * strip would go either side of it later, which is why the arithmetic
-         * is written around the button's own size rather than against the band's
-         * edges -- adding a neighbour should not move this one.
+         * CENTRED, AND NOW THERE ARE THREE IN IT. The operator asked for the
+         * first control in the middle of the empty space with nothing beside
+         * it; the row that grew either side of it was written to keep this
+         * centring rather than to preserve the single button's own position --
+         * see THE ROW OF THREE below, which centres the GROUP.
          *
          * IT DOES NOT RECENTRE ON A RESIZE, and that is a known and accepted
          * limit rather than an oversight: the widget set places widgets at a
          * point or against an edge, and "centred" is neither, so a window
-         * dragged bigger would leave the button where it was. This window opens
-         * maximised -- TD_OPEN_MAXIMIZED is set for this board -- and the
+         * dragged bigger would leave the controls where they were. This window
+         * opens maximised -- TD_OPEN_MAXIMIZED is set for this board -- and the
          * desktop is a fixed 40x26, so the client it is laid out for is the one
          * it keeps.
          */
@@ -1087,34 +1071,31 @@ static void launch(void)
                              PP_ROWS, on_next_click, NULL);
     }
 
-    s_now = td_label(s_win, 0, -4, 0, "");
-    s_status = td_label(s_win, 0, -3, 0, "");
+    s_now = td_label(s_win, 0, -3, 0, "");
+    s_status = td_label(s_win, 0, -2, 0, "");
     td_widget_set_color(s_status, td_theme()->dim, TD_COLOR_DEFAULT);
 
     /*
-     * THE TRANSPORT ROW, in the order every player puts it: back / play /
-     * forward, then stop.
+     * THE TEXT TRANSPORT ROW IS GONE, AND THIS IS WHERE IT WENT.
      *
-     * UP IS NOT HERE ANY MORE. It was a button for a PLACE rather than for an
-     * action, and the parent row at the top of the list now does that job --
-     * where every file manager puts it, so a finger looks there first. Two
-     * controls for one duty is the duplication this project has paid for
-     * before, and this one also cost a sixth of the row.
+     * It held back / Play / forward / Stop as words along the bottom, and the
+     * band above it holds the same back / play-pause / forward as touch-art.
+     * Two sets of transport controls that look different is duplication that
+     * reads as an accident later, and the operator chose the quiet transport:
+     * the band is now the whole of the controls on the glass.
      *
-     * A BUTTON IS ITS CAPTION PLUS FOUR CELLS (widgets.c, td_button), so the
-     * four that remain are 5 + 8 + 5 + 8 = 26 of the window's 38 cells. They
-     * start at 6 because 26 centred in 38 leaves six cells either side, and a
-     * transport pressed against the left frame reads as though a button were
-     * missing from it -- which, once, was exactly true.
+     * STOP WENT WITH THE ROW, and that is the cost of the choice rather than a
+     * gap left by it. Three is the operator's stated limit for the band, so a
+     * fourth control was not available, and stop is the one transport action
+     * a wearer reaches for least -- `music stop` on the console still does it,
+     * which is why this is a smaller loss than it reads as. If stop is wanted
+     * back on the glass, the band has to give something up to make room.
      *
-     * "<" and ">" rather than "Prev" and "Next" because the words cost 8 cells
-     * each: with them the row is 34, and a frame that takes a column would clip
-     * the last button, which is a button a finger misses.
+     * THE ROW THAT IS LEFT IS THREE, anchored from the bottom edge: now-playing
+     * at -3, status at -2, the message line at -1. The band took no row from
+     * them -- it sits in the space the list gave up, which is why LIST_ROWS_BELOW
+     * counts three and not four.
      */
-    td_button(s_win, 6, -2, "<", on_prev, NULL);
-    td_button(s_win, 11, -2, "Play", on_play, NULL);
-    td_button(s_win, 19, -2, ">", on_next, NULL);
-    td_button(s_win, 24, -2, "Stop", on_stop, NULL);
 
     s_message = td_label(s_win, 0, -1, 0, "");
     td_widget_set_color(s_message, td_theme()->dim, TD_COLOR_DEFAULT);
