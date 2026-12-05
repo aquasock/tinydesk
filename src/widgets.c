@@ -200,7 +200,15 @@ td_widget_t *td_list(td_window_t *win, td_rect_t rect, td_list_item_fn get_item,
 
 td_widget_t *td_progress(td_window_t *win, int x, int y, int width)
 {
-    return alloc_widget(win, TD_WT_PROGRESS, td_rect(x, y, width, 1), false);
+    td_widget_t *w = alloc_widget(win, TD_WT_PROGRESS, td_rect(x, y, width, 1), false);
+
+    /* A progress bar's own label sits in the middle of it, so that is the
+     * default; td_widget_set_align() can move it. Nothing else about a progress
+     * bar has ever been aligned, so this changes no existing drawing. */
+    if (w)
+        w->align = TD_ALIGN_CENTER;
+
+    return w;
 }
 
 /*
@@ -850,13 +858,68 @@ static void draw_list(td_widget_t *w, td_rect_t r, bool focused, const td_theme_
     }
 }
 
+/*
+ * A PROGRESS BAR MAY CARRY ITS OWN LABEL, CUT OUT OF THE FILL.
+ *
+ * The one-row bar is the only place a progress figure can go without taking a
+ * second row from somebody, so the text sits ON the bar rather than beside it.
+ * It is drawn per cell with the two colours SWAPPED against whatever is under
+ * it -- block colour as the character's background where the bar is filled,
+ * window background where it is not, and the opposite as the glyph -- so the
+ * characters read as a negative cut into the bar. That keeps the bar honest:
+ * the fill is still visible through the digits, which a text box with an opaque
+ * background over the middle of the bar would not.
+ *
+ * THE LABEL IS CENTRED AND CLIPPED, not scrolled, because a progress bar's label
+ * says one short thing about its own position and there is nowhere for the rest
+ * of a longer string to be. `align` is honoured so a caller can override it.
+ */
 static void draw_progress(const td_widget_t *w, td_rect_t r, const td_theme_t *t)
 {
     int filled = r.w * w->value / 100;
     uint8_t fg = pick(w->fg, t->accent);
     uint8_t bg = pick(w->bg, t->win_bg);
+
     for (int x = 0; x < r.w; x++)
         td_putc(r.x + x, r.y, x < filled ? 0x2588 : 0x2591, fg, bg, 0);
+
+    const char *text = TXT(w);
+
+    if (!text[0] || r.w <= 0)
+        return;
+
+    int len = td_utf8_len(text);
+
+    if (len > r.w)
+        len = r.w;
+
+    int tx = r.x;
+
+    if (w->align == TD_ALIGN_CENTER)
+        tx = r.x + (r.w - len) / 2;
+    else if (w->align == TD_ALIGN_RIGHT)
+        tx = r.x + r.w - len;
+
+    /* One cell at a time, so each character can take the colours of the bar
+     * underneath itself rather than of the bar as a whole. */
+    for (int n = 0; n < len; n++)
+    {
+        uint32_t cp = td_utf8_next(&text);
+
+        if (cp == 0)
+            break;
+        if (cp < 0x20u)
+            cp = ' ';
+
+        const int x = tx + n;
+
+        if (x < r.x || x >= r.x + r.w)
+            continue;
+
+        const bool on_fill = n + (tx - r.x) < filled;
+
+        td_putc(x, r.y, cp, on_fill ? bg : fg, on_fill ? fg : bg, TD_BOLD);
+    }
 }
 
 /*

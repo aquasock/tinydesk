@@ -398,6 +398,71 @@ static void test_checkbox_button_progress(void)
     r = td_widget_rect(p);
     CHECK_EQ(cell(r.x + 4, r.y)->ch, 0x2588);  /* five of ten cells filled */
     CHECK_EQ(cell(r.x + 5, r.y)->ch, 0x2591);
+
+    /* A progress bar centres its own label by default, because that is the
+     * only sensible place for it and nothing else about a bar is aligned. */
+    CHECK_EQ(p->align, TD_ALIGN_CENTER);
+}
+
+/*
+ * THE PROGRESS BAR'S OWN LABEL, drawn ON the bar rather than beside it, with the
+ * two colours inverted per cell so the characters cut into the fill.
+ *
+ * The per-cell colour is the part worth testing: a whole-bar inversion would put
+ * the same colour behind every character, and where the label straddles the fill
+ * boundary -- which it does for most of a track -- half of it would become
+ * unreadable. So the assertions below check one cell on each side of the boundary.
+ */
+static void test_progress_label(void)
+{
+    td_window_t *w = new_window();
+    td_widget_t *p = td_progress(w, 0, 0, 20);
+
+    td_progress_set(p, 50);
+
+    /* No label: the bar is blocks and shade and nothing else. Half of 20 is 10,
+     * so cells 0..9 are fill and cell 10 is the first shade. */
+    td_wm_compose(&s_back);
+    td_rect_t r = td_widget_rect(p);
+    CHECK_EQ(cell(r.x + 9, r.y)->ch, 0x2588);
+    CHECK_EQ(cell(r.x + 10, r.y)->ch, 0x2591);
+
+    /* A ten-character label centred in 20 cells starts at column 5, so it spans
+     * columns 5..14 -- straddling the fill boundary at column 10. */
+    td_widget_set_text(p, "0123456789");
+    td_wm_compose(&s_back);
+
+    CHECK_EQ(cell(r.x + 5, r.y)->ch, '0');      /* centred: 20-10 = 10, /2 = 5 */
+    CHECK_EQ(cell(r.x + 14, r.y)->ch, '9');
+
+    /* Colours invert against what is underneath: the first character sits on
+     * fill, so its fg is the bar's bg; the last sits on shade, so its fg is the
+     * bar's fg. Getting this backwards is a label that vanishes. */
+    const td_cell_t *on_fill = cell(r.x + 5, r.y);
+    const td_cell_t *off_fill = cell(r.x + 14, r.y);
+    CHECK(on_fill->ch == '0' && off_fill->ch == '9');
+    CHECK(on_fill->fg != off_fill->fg);
+    CHECK_EQ(on_fill->fg, off_fill->bg);
+    CHECK_EQ(on_fill->bg, off_fill->fg);
+
+    /* A label longer than the bar is clipped, not wrapped and not run off. */
+    td_widget_t *q = td_progress(w, 0, 2, 6);
+    td_widget_set_text(q, "0123456789ABCDEF");
+    td_wm_compose(&s_back);
+    r = td_widget_rect(q);
+    CHECK_EQ(cell(r.x + 5, r.y)->ch, '5');   /* six cells: the first six */
+    CHECK_EQ(cell(r.x + 6, r.y)->ch, ' ');   /* column 6 is outside the widget */
+
+    /* Alignment is honoured, so a caller can put the label at either end. */
+    td_widget_set_align(q, TD_ALIGN_LEFT);
+    td_wm_compose(&s_back);
+    r = td_widget_rect(q);
+    CHECK_EQ(cell(r.x, r.y)->ch, '0');
+
+    td_widget_set_align(q, TD_ALIGN_RIGHT);
+    td_wm_compose(&s_back);
+    r = td_widget_rect(q);
+    CHECK_EQ(cell(r.x + 5, r.y)->ch, '5');
 }
 
 /* -------------------------------------------------------------- slider */
@@ -693,6 +758,7 @@ int main(void)
     test_list();
     test_scrollbar();
     test_checkbox_button_progress();
+    test_progress_label();
     test_slider();
     test_focus();
     test_msgbox();

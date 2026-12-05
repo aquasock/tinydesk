@@ -411,13 +411,11 @@ static void show_status(void)
      * over audible music. The name comes from the path either way. */
     if (st.running)
     {
-        /* Long enough for "elapsed / total  word  rate Hz" with every field at
-         * its widest; the label on the glass clips what does not fit, which is a
-         * display concern rather than a buffer one. */
+        /* Long enough for the word and the rate with every field at its widest;
+         * the label on the glass clips what does not fit, which is a display
+         * concern rather than a buffer one. */
         char line[64];
-        char t[12];
 
-        fmt_time(t, sizeof(t), st.seconds);
         /*
          * The rate is 0 between pressing Play and the decoder parsing
          * STREAMINFO -- a few hundred milliseconds. Printing "0 Hz" there is a
@@ -433,22 +431,15 @@ static void show_status(void)
          */
         const char *what = st.state != 1 ? "stopping" : (st.paused ? "paused" : "playing");
 
-        if (st.duration)
-        {
-            char total[12];
-
-            fmt_time(total, sizeof(total), st.duration);
-
-            if (st.rate)
-                snprintf(line, sizeof(line), "%s / %s  %s  %lu Hz", t, total, what,
-                         (unsigned long)st.rate);
-            else
-                snprintf(line, sizeof(line), "%s / %s  %s", t, total, what);
-        }
-        else if (st.rate)
-            snprintf(line, sizeof(line), "%s  %s  %lu Hz", t, what, (unsigned long)st.rate);
+        /* The clock lives ON THE PROGRESS BAR now, so this line carries only what
+         * the bar cannot: the state and the rate. The duration suffix went with
+         * it -- printing "0:42 / 3:58" here and again over the bar would be the
+         * same fact in two places, which is the duplication this window keeps
+         * having to be corrected for. */
+        if (st.rate)
+            snprintf(line, sizeof(line), "%s  %lu Hz", what, (unsigned long)st.rate);
         else
-            snprintf(line, sizeof(line), "%s  %s", t, what);
+            snprintf(line, sizeof(line), "%s", what);
         /* The NAME COMES FROM THE PATH, not from st.index: the index is a row
          * in whatever listing is on the glass, and the wearer may have browsed
          * away from the folder the track was started in. */
@@ -477,7 +468,7 @@ static void show_status(void)
      *
      * Frames over (duration x rate) rather than elapsed seconds over duration,
      * because seconds are already rounded down: a bar stepped from whole seconds
-     * would sit still for a second and then jump, and on a 38-cell bar that is
+     * would sit still for a second and then jump, and on a bar this short that is
      * most of a cell at a time.
      *
      * IT IS HIDDEN IN THREE CASES AND ALL THREE ARE DELIBERATE. No duration --
@@ -500,6 +491,26 @@ static void show_status(void)
                 pct = 100;
 
             td_progress_set(s_prog, (int)pct);
+
+            /*
+             * THE CLOCK IS WRITTEN ON THE BAR, not beside it.
+             *
+             * It replaces the status line's duration suffix rather than
+             * duplicating it: the bar and the number describe the same progress
+             * from two angles and belong together, and a one-row bar is the only
+             * place a figure can go without taking a row from the library.
+             *
+             * td_widget_printf COMPARES BEFORE IT WRITES, so a tick that lands
+             * inside the same second costs nothing -- which matters here because
+             * this runs twice a second and the text changes once.
+             */
+            char clock[12];
+            char total[12];
+
+            fmt_time(clock, sizeof(clock), st.seconds);
+            fmt_time(total, sizeof(total), st.duration);
+            td_widget_printf(s_prog, "%s / %s", clock, total);
+
             td_widget_set_visible(s_prog, true);
         }
         else
@@ -1181,7 +1192,20 @@ static void launch(void)
          */
         if (prog_y < vol_y && prog_y <= band_bottom)
         {
-            s_prog = td_progress(s_win, 0, prog_y, 0);
+            /*
+             * ONE CELL OF MARGIN EITHER SIDE, AND THAT IS A LAYOUT CHOICE rather
+             * than a limit of the widget. A bar running the full client width sat
+             * hard against both frames while the volume slider below it starts at
+             * column 4 behind a "Vol" label, so the two rows read as though they
+             * belonged to different windows. Pulling the bar in by one cell each
+             * side is the smallest margin that separates it from the frame without
+             * costing the bar a tenth of its length.
+             *
+             * `client.w - 2` IS EXPLICIT RATHER THAN 0, because a width of 0 means
+             * "extend to the right edge" in this widget set -- which would silently
+             * put the bar back at full width and undo the margin.
+             */
+            s_prog = td_progress(s_win, 1, prog_y, client.w - 2);
             td_widget_set_visible(s_prog, false);
         }
 
