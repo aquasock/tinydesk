@@ -55,6 +55,14 @@
 #define WIN_H   20
 
 /*
+ * WHAT THE LIST DOES NOT GET. Above it: the path line (1 row) -- the list starts
+ * at row 1. Below it: now-playing, status, the transport and the message line,
+ * anchored to the bottom edge and unchanged by this.
+ */
+#define LIST_ROWS_ABOVE 1
+#define LIST_ROWS_BELOW 4
+
+/*
  * Where music is looked for, in order.
  *
  * THE ORDER IS WHICH CARD IS IN THE WATCH, not which layout is nicer. This
@@ -679,14 +687,50 @@ static void launch(void)
 
     /*
      * THE LAYOUT, top to bottom. The path line and the list are measured from
-     * the top; everything below is anchored to the bottom edge, so a resize
-     * grows the list and leaves the transport where it was.
+     * the top; everything below is anchored to the bottom edge. The list takes
+     * half of what is left between them -- see the block below for why it is
+     * computed from the client rect rather than from a row count.
      */
     s_path = td_label(s_win, 0, 0, 0, "");
     td_widget_set_color(s_path, td_theme()->dim, TD_COLOR_DEFAULT);
 
-    s_list = td_list(s_win, td_rect(0, 1, -1, -5), item_text, on_activate, NULL);
-    td_scrollbar(s_win, -1, 1, -5, s_list);
+    /*
+     * THE LIST IS HALF THE WINDOW, AND THAT IS A DELIBERATE ALLOCATION RATHER
+     * THAN A LEFT-OVER.
+     *
+     * It used to run from below the path line all the way down to the
+     * transport, which on this port's maximised window was 17 rows: more
+     * library than a wrist needs to see at once, bought with the space a
+     * player's own information would want. Halving it gives that space back to
+     * the bottom of the window.
+     *
+     * COMPUTED FROM THE CLIENT RECT, NOT FROM A FIXED ROW COUNT, because the
+     * window opens MAXIMISED here (TD_OPEN_MAXIMIZED is set for this board) and
+     * the client is whatever the desktop's grid gives -- 23 rows on a 40x26
+     * screen today, and not the 20x38 the window descriptor asks for. A literal
+     * "-12" would be half of one particular size and wrong on the next.
+     *
+     * THE FLOOR OF THREE ROWS is the smallest list worth scrolling; below that
+     * the path line and the transport would be fighting over the window, and a
+     * window that small is not one this app is designed for.
+     */
+    {
+        const td_rect_t client = td_win_client(s_win);
+
+        /* Rows 0 and 1 are the path line and the list's first row; the bottom
+         * four are now-playing, status, transport and the message line. */
+        const int available = client.h - LIST_ROWS_ABOVE - LIST_ROWS_BELOW;
+        int rows = available > 0 ? available / 2 : 0;
+
+        if (rows < 3)
+            rows = 3;
+        if (rows > available)
+            rows = available > 0 ? available : 3;
+
+        s_list = td_list(s_win, td_rect(0, LIST_ROWS_ABOVE, -1, rows), item_text,
+                         on_activate, NULL);
+        td_scrollbar(s_win, -1, LIST_ROWS_ABOVE, rows, s_list);
+    }
 
     s_now = td_label(s_win, 0, -4, 0, "");
     s_status = td_label(s_win, 0, -3, 0, "");
