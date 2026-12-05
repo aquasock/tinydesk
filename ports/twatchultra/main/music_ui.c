@@ -101,6 +101,7 @@ static td_widget_t *s_list, *s_path, *s_now, *s_status, *s_message;
 static td_widget_t *s_pp;      /* the play/pause touch button */
 static td_widget_t *s_prev, *s_next;
 static td_widget_t *s_prog;    /* how far through the track, 0 when it is unknown */
+static td_widget_t *s_clock;   /* remaining / total, on its own row above the bar */
 
 /*
  * THE TRANSPORT BUTTON'S TWO DRAWINGS, AND WHY THEY ARE BLOCKS.
@@ -471,6 +472,11 @@ static void show_status(void)
      * would sit still for a second and then jump, and on a bar this short that is
      * most of a cell at a time.
      *
+     * THE NUMBER IS NO LONGER WRITTEN ON THE BAR. It has a row of its own directly
+     * above, so the bar is now only the level -- and a level drawn under a figure
+     * that already says the same thing twice was the previous arrangement, not a
+     * second opinion. The widget still supports a label; nothing sets one here.
+     *
      * IT IS HIDDEN IN THREE CASES AND ALL THREE ARE DELIBERATE. No duration --
      * the file did not say. No rate -- the decoder has not parsed its header yet,
      * which lasts a few hundred milliseconds at the start of a track. And IDLE
@@ -491,31 +497,36 @@ static void show_status(void)
                 pct = 100;
 
             td_progress_set(s_prog, (int)pct);
+            td_widget_set_visible(s_prog, true);
 
             /*
-             * THE CLOCK IS WRITTEN ON THE BAR, not beside it.
+             * REMAINING FIRST, TOTAL SECOND, which is the order the operator
+             * asked for and the order that answers the question a player is
+             * actually asked: how much is left, out of how much in all. Elapsed
+             * time is the bar's job now -- it is the filled part -- so printing
+             * it here as well would be the same fact twice.
              *
-             * It replaces the status line's duration suffix rather than
-             * duplicating it: the bar and the number describe the same progress
-             * from two angles and belong together, and a one-row bar is the only
-             * place a figure can go without taking a row from the library.
+             * IT NEVER GOES NEGATIVE. `seconds` is frames over rate and the frame
+             * count can step past the declared duration by a fraction of a second
+             * on the last block, so the subtraction is clamped rather than
+             * trusted; a player that prints -0:01 as a track ends reads as broken.
              *
-             * td_widget_printf COMPARES BEFORE IT WRITES, so a tick that lands
-             * inside the same second costs nothing -- which matters here because
-             * this runs twice a second and the text changes once.
+             * td_widget_printf COMPARES BEFORE IT WRITES, so a tick inside the
+             * same second costs nothing.
              */
-            char clock[12];
+            uint32_t left = st.seconds < st.duration ? st.duration - st.seconds : 0;
+            char rem[12];
             char total[12];
 
-            fmt_time(clock, sizeof(clock), st.seconds);
+            fmt_time(rem, sizeof(rem), left);
             fmt_time(total, sizeof(total), st.duration);
-            td_widget_printf(s_prog, "%s / %s", clock, total);
-
-            td_widget_set_visible(s_prog, true);
+            td_widget_printf(s_clock, "-%s / %s", rem, total);
+            td_widget_set_visible(s_clock, true);
         }
         else
         {
             td_widget_set_visible(s_prog, false);
+            td_widget_set_visible(s_clock, false);
         }
     }
 
@@ -985,6 +996,14 @@ static void on_close(td_window_t *win)
     s_pp = NULL;
     s_prev = NULL;
     s_next = NULL;
+    /* THE BAR AND THE CLOCK WERE MISSING FROM THIS LIST, and had been since the
+     * bar arrived: both are guarded with `if (s_prog)` / `if (s_clock)`, which
+     * tests a POINTER, not a live widget -- so a closed window left them pointing
+     * at freed widgets and the next show_status() would have written into one.
+     * The tick timer belongs to the window and stops with it, which is why this
+     * never showed up; it is a fault that only waits for a second caller. */
+    s_prog = NULL;
+    s_clock = NULL;
     s_pp_shows_pause = false;
 }
 
@@ -1180,39 +1199,53 @@ static void launch(void)
          * control that is not there. The band's own placement is already accepted
          * as fixed-size (see above); this refuses rather than overlapping.
          */
-        const int vol_y = by + PP_ROWS + 1;
-        const int prog_y = by + PP_ROWS + 2;
+        const int clock_y = by + PP_ROWS;             /* remaining / total */
+        const int prog_y  = by + PP_ROWS + 1;         /* the level        */
+        /* by + PP_ROWS + 2 is left EMPTY on purpose -- see below      */
+        const int vol_y   = by + PP_ROWS + 3;         /* the volume       */
 
         /*
-         * THE VOLUME SLIDER TAKES THE ROW UNDER THE BAND'S GAP AND THE PROGRESS
-         * BAR TAKES THE ONE BELOW IT.
+         * THE STACK, TOP TO BOTTOM: remaining/total, the progress bar, a blank
+         * row, the volume slider.
          *
-         * The bar came first and sat closest to the transport; the operator moved
-         * it down so the two read in the order they are used -- the band drives the
-         * track, the volume sets the level it plays at, and the progress bar reports
-         * how far through it is. The order is a judgement about a stack, so it is
-         * recorded here rather than left to be re-derived from what was written
-         * first.
+         * That is the operator's order and it is worth stating why it holds up
+         * rather than only recording it. The three rows are ordered from the most
+         * particular to the most general: the clock is about THIS track, the bar is
+         * about this track too but as a shape, and the volume is about the watch
+         * and outlives every track. Putting the volume last keeps the two things
+         * that change when a track does together at the top of the stack.
          *
-         * BOTH SIT ONE ROW FURTHER DOWN THAN THEY FIRST LANDED, leaving a blank row
-         * between the band and the slider. Without it the slider read as though it
-         * were the fourth row of the band rather than a separate control, which is
-         * the same complaint the band itself answered one cycle earlier -- a control
-         * touching the thing above it looks like part of it.
+         * THE BLANK ROW BETWEEN THE BAR AND THE VOLUME IS THE POINT rather than an
+         * oversight: without it the slider reads as the fourth row of the transport
+         * rather than as a separate control, which is exactly what happened when it
+         * sat directly under the band and what a blank row fixed there.
          *
-         * BOTH ARE PLACED FROM THE BAND, not from the bottom edge, so the three
-         * band controls and these two rows move together as one stack.
+         * ALL FOUR ARE PLACED FROM THE BAND, not from the bottom edge, so they move
+         * together as one stack. On this client that puts them at rows 15, 16, 17
+         * and 18, with row 19 spare before the now-playing line at 20.
          *
-         * THE PROGRESS BAR SHOWS NOTHING UNTIL THERE IS SOMETHING TRUE TO SHOW. It
-         * is created hidden and raised by show_status() only when the track's own
-         * header gave a length; a bar drawn at zero for a file that cannot say how
-         * long it is would read as "stuck at the start", which is a worse lie than
-         * an absent bar.
+         * THE PROGRESS BAR AND THE CLOCK SHOW NOTHING UNTIL THERE IS SOMETHING TRUE
+         * TO SHOW. Both are created hidden and raised by show_status() only when the
+         * track's own header gave a length. A bar drawn at zero for a file that
+         * cannot say how long it is would read as "stuck at the start", and a clock
+         * on such a file has no total to count down from -- an absent row is the
+         * honest rendering of both.
          *
-         * IT ONLY DISPLAYS. Making it seek is a later cycle and would replace
+         * THE BAR ONLY DISPLAYS. Making it seek is a later cycle and would replace
          * td_progress with something focusable; keeping it a progress bar now is
          * what stops the drawing from promising a control that does not answer yet.
          */
+
+        /* Centred over the bar's width rather than the window's, so the figure
+         * sits under the level it describes. */
+        if (clock_y <= band_bottom)
+        {
+            s_clock = td_label(s_win, 1, clock_y, client.w - 2, "");
+            td_widget_set_align(s_clock, TD_ALIGN_CENTER);
+            td_widget_set_color(s_clock, td_theme()->dim, TD_COLOR_DEFAULT);
+            td_widget_set_visible(s_clock, false);
+        }
+
         if (prog_y <= band_bottom)
         {
             /*
