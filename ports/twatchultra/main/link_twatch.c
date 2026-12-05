@@ -996,7 +996,21 @@ typedef struct
 } margin_preset_t;
 
 static const margin_preset_t s_margin_presets[] = {
-    { "Slate", 0x10A2, 0xFD60, 0xFF15 },   /* dark grey face, amber border, cream */
+      /* THE FACE IS THE ONLY VALUE THAT DIFFERS BETWEEN THESE TWO, and its
+     * lightness has been adjusted by eye more than once, so the ladder is here
+     * rather than left to be recomputed: each step raises r5 and b5 by one and g6
+     * by two, which keeps the same slight green cast the original had.
+     *
+     *   0x10A2  #101410   the original, too dark
+     *   0x18E3  #181C18   current
+     *   0x2124  #202420   one step lighter
+     *   0x2965  #282C28   two steps lighter
+     *   0x31A6  #303430   three steps lighter
+     *   0x39E7  #383C38   four steps lighter
+     *
+     * Above about 0x31A6 the face stops reading as a recess against the amber
+     * border and starts competing with it. */
+    { "Slate", 0x18E3, 0xFD60, 0xFF15 },   /* grey face, amber border, cream */
     { "Amber", 0x3901, 0xFD60, 0xFF15 },   /* dark brown, amber border, cream */
 };
 
