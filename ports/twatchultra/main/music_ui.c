@@ -93,6 +93,7 @@ static const char *const k_roots[] = {
 static td_window_t *s_win;
 static td_widget_t *s_list, *s_path, *s_now, *s_status, *s_message;
 static td_widget_t *s_pp;      /* the play/pause touch button */
+static td_widget_t *s_prev, *s_next;
 
 /*
  * THE TRANSPORT BUTTON'S TWO DRAWINGS, AND WHY THEY ARE BLOCKS.
@@ -129,8 +130,49 @@ static const char *const k_art_pause[] = {
     " \xe2\x96\x88\xe2\x96\x88  \xe2\x96\x88\xe2\x96\x88 ",
 };
 
+/*
+ * THE SKIP GLYPHS, ON THE SAME CONSTRUCTION AS THE TRIANGLE.
+ *
+ * The triangle reuses play's own shape -- vertical left edge, half-block slope
+ * -- with a full-height bar added on the side it points to. The tip's half
+ * block reaches the bar in the middle rows, which is what makes the pair read as
+ * one glyph ("skip") rather than as a triangle beside a line ("play, and a
+ * thing"). At four rows that contact is the whole difference, so it is not
+ * decoration.
+ *
+ * THE BAR IS ONE CELL OF FULL BLOCK, not a U+25AE or a half block. Both were
+ * tried: U+25AE is 6 px tall inside a 16 px cell and stacks into a dashed
+ * column, and a half block leaves a visible gap that detaches the bar from the
+ * triangle. A cell is the only unit here that is continuous.
+ *
+ * PREV IS THE MIRROR OF NEXT, not an independent drawing, so the pair cannot
+ * drift apart: same bar, same triangle, reflected.
+ */
+static const char *const k_art_next[] = {
+    " \xe2\x96\x88\xe2\x96\x84   \xe2\x96\x88 ",
+    " \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x84\xe2\x96\x88 ",
+    " \xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x80\xe2\x96\x88 ",
+    " \xe2\x96\x88\xe2\x96\x80   \xe2\x96\x88 ",
+};
+
+static const char *const k_art_prev[] = {
+    " \xe2\x96\x88   \xe2\x96\x84\xe2\x96\x88 ",
+    " \xe2\x96\x88\xe2\x96\x84\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88 ",
+    " \xe2\x96\x88\xe2\x96\x80\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88 ",
+    " \xe2\x96\x88   \xe2\x96\x80\xe2\x96\x88 ",
+};
+
 #define PP_ROWS 4
 #define PP_COLS 8
+/*
+ * THREE BUTTONS AND NO MORE, WHICH IS WHY THE GAPS ARE THE SPARE CELLS RATHER
+ * THAN A CHOSEN NUMBER. Eight columns each is twenty-four of the client's
+ * thirty-six; the twelve left over divide into two margins and two gaps, and
+ * four cells between controls of eight reads as a group rather than as a row of
+ * three separate things.
+ */
+#define PP_SLOTS 3
+#define PP_GAP   4
 
 /* The root that was found, and the directory the list is showing. Both are ""
  * before the first scan, and s_root == s_cwd means "at the top". */
@@ -792,6 +834,30 @@ static void on_play_pause(td_widget_t *w, void *user)
     show_pp();
 }
 
+/*
+ * SKIP, WHICH IS THE TRANSPORT ROW'S OWN STEP -- INCLUDING ITS RULE THAT PREV
+ * AND NEXT ONLY START AUDIO WHEN SOMETHING IS ALREADY PLAYING.
+ *
+ * Reused rather than reimplemented, so a skip and the ">" button cannot come to
+ * mean different things: `step()` walks to the next FILE in the listing (skipping
+ * folders and the parent row), moves the highlight there, and plays it only if
+ * the player is already running. Reading the same call in two places is cheaper
+ * than keeping two opinions about what Next does.
+ */
+static void on_prev_click(td_widget_t *w, void *user)
+{
+    (void)w;
+    (void)user;
+    step(-1);
+}
+
+static void on_next_click(td_widget_t *w, void *user)
+{
+    (void)w;
+    (void)user;
+    step(1);
+}
+
 static void on_tick(td_window_t *win)
 {
     (void)win;
@@ -855,6 +921,8 @@ static void on_close(td_window_t *win)
     /* The widgets went with the window; the pointer must not outlive them or
      * the next tick would draw art into a freed widget. */
     s_pp = NULL;
+    s_prev = NULL;
+    s_next = NULL;
     s_pp_shows_pause = false;
 }
 
@@ -987,13 +1055,36 @@ static void launch(void)
         const int band_top = LIST_ROWS_ABOVE + rows;
         const int band_bottom = client.h - LIST_ROWS_BELOW - 1;   /* last free row */
         const int band_h = band_bottom - band_top + 1;
-        const int bx = (client.w - PP_COLS) / 2;
         int by = band_top + (band_h - PP_ROWS) / 2;
 
         if (by < band_top)
             by = band_top;
 
-        s_pp = td_touchart(s_win, bx, by, k_art_play, PP_ROWS, on_play_pause, NULL);
+        /*
+         * THE ROW OF THREE, CENTRED AS A GROUP.
+         *
+         * The three controls are laid out from the GROUP's left edge rather than
+         * one at a time, so that adding or removing one keeps the row centred --
+         * which is what the previous cycle's arithmetic was written for ("adding
+         * a neighbour should not move this one" was true of the button's own
+         * position, and this is the correction: the row centres, so the middle
+         * control stays on the middle cell and the outer two move out to make
+         * room).
+         *
+         * `slack` can be negative on a window narrower than the row, and every
+         * control is placed from it regardless; the client it is laid out for is
+         * fixed (see below), so this is a guard against arithmetic that would
+         * otherwise place a button at a negative column, not a responsive layout.
+         */
+        const int row_w = PP_SLOTS * PP_COLS + (PP_SLOTS - 1) * PP_GAP;
+        const int slack = (client.w - row_w) / 2;
+        const int first_x = slack > 0 ? slack : 0;
+
+        s_prev = td_touchart(s_win, first_x, by, k_art_prev, PP_ROWS, on_prev_click, NULL);
+        s_pp = td_touchart(s_win, first_x + PP_COLS + PP_GAP, by, k_art_play, PP_ROWS,
+                           on_play_pause, NULL);
+        s_next = td_touchart(s_win, first_x + 2 * (PP_COLS + PP_GAP), by, k_art_next,
+                             PP_ROWS, on_next_click, NULL);
     }
 
     s_now = td_label(s_win, 0, -4, 0, "");
