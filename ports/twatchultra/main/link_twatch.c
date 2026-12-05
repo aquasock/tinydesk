@@ -975,10 +975,19 @@ static void port_app_register(const td_app_t *app)
  * combination that cannot be read, and the person least able to fix it would be
  * the one looking at it.
  *
- * THE FIRST PRESET IS THE SHIPPED DEFAULT, unchanged: `Slate` is the dark grey
- * face with the violet border the operator saw on the glass and asked to keep,
- * and its label is 0, which means "the terminal's own green" rather than a
- * colour of its own.
+ * THE TWO PRESETS NOW DIFFER ONLY IN THEIR FACE: a dark grey and a dark brown,
+ * with the same amber border and cream label over both. THAT IS THE OPERATOR'S
+ * CHOICE AND IT REVERSED THE ORIGINAL DEFAULT, which was a grey face with a
+ * violet border and the terminal's own green label -- the combination seen on
+ * the glass and asked to keep when it was first written. They asked for it to
+ * take the amber border and cream label instead, so the violet and the green are
+ * gone from this table entirely rather than kept as a third option.
+ *
+ * A PRESET, NOT THREE COLOUR WHEELS, because the values have to agree: a face,
+ * a border that reads as a border against that face, and a label that reads
+ * against both. Independently chosen colours would let a wearer build a
+ * combination that cannot be read, and the person least able to fix it would be
+ * the one looking at it.
  */
 typedef struct
 {
@@ -987,7 +996,7 @@ typedef struct
 } margin_preset_t;
 
 static const margin_preset_t s_margin_presets[] = {
-    { "Slate", 0x10A2, 0x58CB, 0 },        /* dark grey face, violet border  */
+    { "Slate", 0x10A2, 0xFD60, 0xFF15 },   /* dark grey face, amber border, cream */
     { "Amber", 0x3901, 0xFD60, 0xFF15 },   /* dark brown, amber border, cream */
 };
 
