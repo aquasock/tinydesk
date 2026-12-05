@@ -91,14 +91,24 @@ static const td_theme_t s_themes[] = {
      * the focused-widget fill and the active taskbar button use a darker burnt
      * orange so the highlight does not shout on a screen this small.
      *
-     * THE DESKTOP IS THE SAME GREY DARK USES, and that is a reversal worth
-     * recording. It was first written as true black -- #000000, index 16 -- on the
-     * reasoning that this is an AMOLED, where a black pixel is a pixel that is off
-     * and therefore costs no power. The operator looked at both and asked for the
-     * grey back, so the power argument loses to the appearance. The shadow base
-     * came with it: it had been lifted to #1C1C1C so a window's shadow would read
-     * against a black desktop, and against a grey desktop that would be the same
-     * colour as the background and vanish.
+     * THE DESKTOP IS TRUE BLACK AND THE WINDOWS ARE GREY, which is the split that
+     * matters on this panel and took two cycles to find. Black is `#000000`, index
+     * 16, on the AMOLED argument that a black pixel is a pixel that is switched
+     * off -- no power, and deeper than any grey. THE WINDOW BODY IS THEN THE GREY,
+     * #303030, so every window reads as a lit panel floating on a dark screen
+     * rather than as a slightly lighter rectangle on an almost-black one. The
+     * first version had both near-black and the result was a window that could not
+     * be told from its own shadow.
+     *
+     * WHAT USES WIN_BG IS EXACTLY THE TRANSPORT: the three band buttons, the
+     * progress bar and the volume slider all draw on `win_bg`, so this one value
+     * is the field around every control in the Music window. Lists and text boxes
+     * use `input_bg` (index 233, #121212) and stay dark, which leaves the library
+     * as a recessed well in a grey frame rather than every surface at one value.
+     *
+     * THE SHADOW BASE IS #1C1C1C, LIGHTER THAN THE WINDOW AND DARKER THAN NOTHING:
+     * a shadow on a true-black desktop has to be a grey that exists, or it is
+     * black-on-black and invisible.
      *
      * THE RED STAYS RED. close_hover_bg is the one place a colour means something
      * rather than decorating, and a close button that turns amber would read as a
@@ -107,9 +117,9 @@ static const td_theme_t s_themes[] = {
     {
         .name = "Amber",
         .desktop_fg = 94,             /* #875F00, dim amber pattern */
-        .desktop_bg = 234,            /* #1C1C1C, Dark's grey, asked for back */
+        .desktop_bg = 16,             /* #000000, true black: the pixel is off */
         .win_fg = 252,
-        .win_bg = 233,                /* #121212, near-black body */
+        .win_bg = 236,                /* #303030, a grey client area */
         .frame_fg = 240,
         .frame_active_fg = 214,       /* #FFAF00 */
         .title_fg = 16,               /* black on amber */
@@ -125,7 +135,7 @@ static const td_theme_t s_themes[] = {
         .select_fg = 16,
         .select_bg = 214,
         .shadow_fg = 236,
-        .shadow_bg = 232,             /* #080808, as Dark has it */
+        .shadow_bg = 234,             /* #1C1C1C, so a shadow reads on black */
         .taskbar_fg = 250,
         .taskbar_bg = 233,
         .taskbar_active_fg = 16,

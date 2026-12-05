@@ -10,9 +10,12 @@ what breaks.
 ## New in 0.7.0
 
 * **Third built-in theme, `Amber` (`TD_THEME_AMBER`):** a dark theme whose chrome
-  is amber rather than blue, on Dark's grey desktop. Every bright-amber fill
-  carries black text and every dark fill carries white, because white on amber is
-  unreadable — that rule is inverted from Dark rather than copied.
+  is amber rather than blue, on a true-black desktop (#000000 — on an AMOLED a
+  black pixel is a pixel that is off) with a grey window body (#303030) so a window
+  reads as a lit panel rather than as a slightly lighter rectangle. Every
+  bright-amber fill carries black text and every dark fill carries white, because
+  white on amber is unreadable — that rule is inverted from Dark rather than
+  copied.
 * **The Settings theme control cycles** instead of offering one checkbox per
   theme, so a theme added to `theme.c` is reachable without a layout change. The
   editor's syntax colours are now selected by theme name rather than by
