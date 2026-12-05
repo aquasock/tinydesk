@@ -84,13 +84,6 @@ static const td_theme_t s_themes[] = {
     /*
      * AMBER, for a dark display that is not blue.
      *
-     * THE DESKTOP IS TRUE BLACK AND THAT IS THE POINT ON THIS PANEL. It is an
-     * AMOLED, where a black pixel is a pixel that is switched off -- so #000000
-     * costs no power and sits deeper than the #1C1C1C the Dark theme uses. The
-     * window bodies stay a near-black grey so that a window still separates from
-     * the desktop it floats on, which is the one thing true black would otherwise
-     * flatten.
-     *
      * EVERY FILL THAT IS BRIGHT AMBER CARRIES BLACK TEXT, and every fill that is
      * dark carries white. Amber is a bright hue and white on it is unreadable, so
      * the rule is inverted from the Dark theme rather than copied: titles,
@@ -98,14 +91,23 @@ static const td_theme_t s_themes[] = {
      * the focused-widget fill and the active taskbar button use a darker burnt
      * orange so the highlight does not shout on a screen this small.
      *
+     * THE DESKTOP IS THE SAME GREY DARK USES, and that is a reversal worth
+     * recording. It was first written as true black -- #000000, index 16 -- on the
+     * reasoning that this is an AMOLED, where a black pixel is a pixel that is off
+     * and therefore costs no power. The operator looked at both and asked for the
+     * grey back, so the power argument loses to the appearance. The shadow base
+     * came with it: it had been lifted to #1C1C1C so a window's shadow would read
+     * against a black desktop, and against a grey desktop that would be the same
+     * colour as the background and vanish.
+     *
      * THE RED STAYS RED. close_hover_bg is the one place a colour means something
      * rather than decorating, and a close button that turns amber would read as a
      * normal control.
      */
     {
         .name = "Amber",
-        .desktop_fg = 94,             /* #875F00, dim amber pattern on black */
-        .desktop_bg = 16,             /* #000000, true black: the pixel is off */
+        .desktop_fg = 94,             /* #875F00, dim amber pattern */
+        .desktop_bg = 234,            /* #1C1C1C, Dark's grey, asked for back */
         .win_fg = 252,
         .win_bg = 233,                /* #121212, near-black body */
         .frame_fg = 240,
@@ -123,7 +125,7 @@ static const td_theme_t s_themes[] = {
         .select_fg = 16,
         .select_bg = 214,
         .shadow_fg = 236,
-        .shadow_bg = 234,             /* visible against a black desktop */
+        .shadow_bg = 232,             /* #080808, as Dark has it */
         .taskbar_fg = 250,
         .taskbar_bg = 233,
         .taskbar_active_fg = 16,
