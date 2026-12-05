@@ -101,7 +101,23 @@ static td_widget_t *s_list, *s_path, *s_now, *s_status, *s_message;
 static td_widget_t *s_pp;      /* the play/pause touch button */
 static td_widget_t *s_prev, *s_next;
 static td_widget_t *s_prog;    /* how far through the track, 0 when it is unknown */
-static td_widget_t *s_clock;   /* remaining / total, on its own row above the bar */
+/*
+ * THE THREE CLOCKS, EACH CENTRED UNDER ONE OF THE BAND'S CONTROLS: elapsed under
+ * previous, total under play/pause, remaining under next.
+ *
+ * THE WIDTH CONSTRAINT DRIVES THIS WHOLE ROW. Each band cell is PP_COLS wide -- 8
+ * columns -- and the three sit at columns 3-10, 15-22 and 27-34, so a label wider
+ * than its cell collides with the cell beside it rather than running off the
+ * window. Widening the cells is not available: three eleven-column controls with
+ * the same gaps need 41 columns and the client is 38, so the row would overflow.
+ *
+ * THAT LEAVES EXACTLY ENOUGH ROOM, and no more. fmt_time() prints "MM:SS", which
+ * is five characters and grows to "1440:00" at the 24-hour clamp; a remaining
+ * time carries a leading minus. So the tightest case is eight characters and the
+ * cell is eight columns -- a fit with no margin, which is worth knowing before
+ * anyone lengthens a format string here.
+ */
+static td_widget_t *s_elapsed, *s_total, *s_remaining;
 
 /*
  * THE TRANSPORT BUTTON'S TWO DRAWINGS, AND WHY THEY ARE BLOCKS.
@@ -172,6 +188,27 @@ static const char *const k_art_prev[] = {
 
 #define PP_ROWS 4
 #define PP_COLS 8
+
+/*
+ * THE WIDEST TIME STRING THIS ROW CAN PRINT, AND THE ASSERTION THAT THE CELL
+ * STILL HOLDS IT.
+ *
+ * Each of the three clocks under the band is one band cell wide, because that is
+ * what keeps them from colliding with each other. A cell is PP_COLS columns, so
+ * any string longer than that is silently clipped -- which looks like a truncated
+ * clock rather than like a layout fault, and would be found by looking at the
+ * glass rather than by the compiler.
+ *
+ * The widest case is a remaining time at the 24-hour clamp: a minus sign, then
+ * fmt_time()'s "1440:00". That is eight characters and the cell is eight columns,
+ * so the fit is exact. SHRINK PP_COLS AND THIS STOPS BUILDING, which is the point:
+ * the band is what sets the cell width, and a future change to it must not quietly
+ * start cutting digits off a clock.
+ */
+#define CLOCK_WIDEST_CHARS 8
+
+_Static_assert(PP_COLS >= CLOCK_WIDEST_CHARS,
+               "a band cell is too narrow for the widest time string");
 /*
  * THREE BUTTONS AND NO MORE, WHICH IS WHY THE GAPS ARE THE SPARE CELLS RATHER
  * THAN A CHOSEN NUMBER. Eight columns each is twenty-four of the client's
@@ -465,17 +502,15 @@ static void show_status(void)
     const uint32_t secs = st.seconds;
 
     /*
-     * THE PROGRESS BAR, FED FROM THE SAME TWO NUMBERS AS THE CLOCK.
+     * THE PROGRESS BAR, FED FROM THE SAME TWO NUMBERS AS THE CLOCKS.
      *
      * Frames over (duration x rate) rather than elapsed seconds over duration,
      * because seconds are already rounded down: a bar stepped from whole seconds
      * would sit still for a second and then jump, and on a bar this short that is
      * most of a cell at a time.
      *
-     * THE NUMBER IS NO LONGER WRITTEN ON THE BAR. It has a row of its own directly
-     * above, so the bar is now only the level -- and a level drawn under a figure
-     * that already says the same thing twice was the previous arrangement, not a
-     * second opinion. The widget still supports a label; nothing sets one here.
+     * THE NUMBER IS NOT ON THE BAR. The three clocks have their own row under the
+     * band, one per control, so the bar is now only the level.
      *
      * IT IS HIDDEN IN THREE CASES AND ALL THREE ARE DELIBERATE. No duration --
      * the file did not say. No rate -- the decoder has not parsed its header yet,
@@ -500,33 +535,47 @@ static void show_status(void)
             td_widget_set_visible(s_prog, true);
 
             /*
-             * REMAINING FIRST, TOTAL SECOND, which is the order the operator
-             * asked for and the order that answers the question a player is
-             * actually asked: how much is left, out of how much in all. Elapsed
-             * time is the bar's job now -- it is the filled part -- so printing
-             * it here as well would be the same fact twice.
+             * ELAPSED, TOTAL, REMAINING -- one under each control, in the order
+             * the operator asked for.
              *
-             * IT NEVER GOES NEGATIVE. `seconds` is frames over rate and the frame
-             * count can step past the declared duration by a fraction of a second
-             * on the last block, so the subtraction is clamped rather than
-             * trusted; a player that prints -0:01 as a track ends reads as broken.
+             * THREE FIGURES RATHER THAN TWO, and they are not redundant even
+             * though any two of them determine the third: elapsed is what the bar
+             * has already drawn, total is the size of the whole, and remaining is
+             * the subtraction a person actually wants when deciding whether to
+             * start something else. Each answers a different question and none of
+             * them has to be computed in the wearer's head.
+             *
+             * REMAINING IS CLAMPED AT ZERO. `seconds` is frames over rate and the
+             * frame count can step past the declared duration by a fraction of a
+             * second on the last block, so an unclamped subtraction would print
+             * -0:00 for an instant as a track ends -- which reads as a fault rather
+             * than as the end of a track.
              *
              * td_widget_printf COMPARES BEFORE IT WRITES, so a tick inside the
              * same second costs nothing.
              */
-            uint32_t left = st.seconds < st.duration ? st.duration - st.seconds : 0;
-            char rem[12];
-            char total[12];
+            const uint32_t left = st.seconds < st.duration ? st.duration - st.seconds : 0;
+            char buf[12];
 
-            fmt_time(rem, sizeof(rem), left);
-            fmt_time(total, sizeof(total), st.duration);
-            td_widget_printf(s_clock, "-%s / %s", rem, total);
-            td_widget_set_visible(s_clock, true);
+            fmt_time(buf, sizeof(buf), st.seconds);
+            td_widget_printf(s_elapsed, "%s", buf);
+
+            fmt_time(buf, sizeof(buf), st.duration);
+            td_widget_printf(s_total, "%s", buf);
+
+            fmt_time(buf, sizeof(buf), left);
+            td_widget_printf(s_remaining, "-%s", buf);
+
+            td_widget_set_visible(s_elapsed, true);
+            td_widget_set_visible(s_total, true);
+            td_widget_set_visible(s_remaining, true);
         }
         else
         {
             td_widget_set_visible(s_prog, false);
-            td_widget_set_visible(s_clock, false);
+            td_widget_set_visible(s_elapsed, false);
+            td_widget_set_visible(s_total, false);
+            td_widget_set_visible(s_remaining, false);
         }
     }
 
@@ -997,13 +1046,15 @@ static void on_close(td_window_t *win)
     s_prev = NULL;
     s_next = NULL;
     /* THE BAR AND THE CLOCK WERE MISSING FROM THIS LIST, and had been since the
-     * bar arrived: both are guarded with `if (s_prog)` / `if (s_clock)`, which
+     * bar arrived: both are guarded with `if (s_prog)` / `if (s_elapsed)`, which
      * tests a POINTER, not a live widget -- so a closed window left them pointing
      * at freed widgets and the next show_status() would have written into one.
      * The tick timer belongs to the window and stops with it, which is why this
      * never showed up; it is a fault that only waits for a second caller. */
     s_prog = NULL;
-    s_clock = NULL;
+    s_elapsed = NULL;
+    s_total = NULL;
+    s_remaining = NULL;
     s_pp_shows_pause = false;
 }
 
@@ -1224,26 +1275,49 @@ static void launch(void)
          * together as one stack. On this client that puts them at rows 15, 16, 17
          * and 18, with row 19 spare before the now-playing line at 20.
          *
-         * THE PROGRESS BAR AND THE CLOCK SHOW NOTHING UNTIL THERE IS SOMETHING TRUE
-         * TO SHOW. Both are created hidden and raised by show_status() only when the
-         * track's own header gave a length. A bar drawn at zero for a file that
-         * cannot say how long it is would read as "stuck at the start", and a clock
-         * on such a file has no total to count down from -- an absent row is the
-         * honest rendering of both.
+         * THE PROGRESS BAR AND THE CLOCKS SHOW NOTHING UNTIL THERE IS SOMETHING
+         * TRUE TO SHOW. All four are created hidden and raised by show_status()
+         * only when the track's own header gave a length. A bar drawn at zero for a
+         * file that cannot say how long it is would read as "stuck at the start",
+         * and a clock on such a file has no total to count down from -- an absent
+         * row is the honest rendering of both.
          *
          * THE BAR ONLY DISPLAYS. Making it seek is a later cycle and would replace
          * td_progress with something focusable; keeping it a progress bar now is
          * what stops the drawing from promising a control that does not answer yet.
          */
 
-        /* Centred over the bar's width rather than the window's, so the figure
-         * sits under the level it describes. */
+        /*
+         * THE THREE CLOCKS, EACH CENTRED IN ITS OWN BAND CELL.
+         *
+         * `first_x + i * (PP_COLS + PP_GAP)` is the same expression the band's own
+         * controls use, so a clock cannot drift away from the button it belongs to:
+         * if the row is ever re-spaced, both move together because both are computed
+         * from the same two constants.
+         *
+         * EACH LABEL IS EXACTLY PP_COLS WIDE, not the window's width. That is what
+         * keeps them apart: a label given the full client width and centred would
+         * compute the same centre but be allowed to overflow its cell, and at eight
+         * columns and up to eight characters there is no room for that. The width IS
+         * the clipping, which is why the tightest string is the one to check before
+         * changing a format.
+         */
         if (clock_y <= band_bottom)
         {
-            s_clock = td_label(s_win, 1, clock_y, client.w - 2, "");
-            td_widget_set_align(s_clock, TD_ALIGN_CENTER);
-            td_widget_set_color(s_clock, td_theme()->dim, TD_COLOR_DEFAULT);
-            td_widget_set_visible(s_clock, false);
+            td_widget_t *clocks[3];
+
+            clocks[0] = s_elapsed = td_label(s_win, first_x, clock_y, PP_COLS, "");
+            clocks[1] = s_total = td_label(s_win, first_x + PP_COLS + PP_GAP, clock_y,
+                                           PP_COLS, "");
+            clocks[2] = s_remaining = td_label(s_win, first_x + 2 * (PP_COLS + PP_GAP),
+                                               clock_y, PP_COLS, "");
+
+            for (int i = 0; i < 3; i++)
+            {
+                td_widget_set_align(clocks[i], TD_ALIGN_CENTER);
+                td_widget_set_color(clocks[i], td_theme()->dim, TD_COLOR_DEFAULT);
+                td_widget_set_visible(clocks[i], false);
+            }
         }
 
         if (prog_y <= band_bottom)
