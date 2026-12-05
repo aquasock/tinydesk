@@ -251,7 +251,28 @@ td_widget_t *td_touchart(td_window_t *win, int x, int y, const char *const *art,
         return NULL;
     }
 
-    td_widget_t *w = alloc_widget(win, TD_WT_TOUCHART, td_rect(x, y, cols, rows), true);
+    /*
+     * NOT FOCUSABLE, AND THAT IS THE POINT OF THE TYPE.
+     *
+     * A control that takes focus is a control the keyboard is now aimed at, and
+     * a tap on a transport button has no business moving the focus away from the
+     * list the wearer was browsing -- reported exactly that way: tapping play
+     * meant tabbing back to the file list before another track could be chosen.
+     *
+     * `focusable` is the one boolean behind three behaviours, because the widget
+     * layer already derives all of them from it: widget_press() sets
+     * win->focus only when it is set, td_widgets_focus_next() skips widgets that
+     * are not focusable, and a widget the keyboard cannot reach never receives
+     * widget_key(). So this is not a new "ignore focus" mode; it is the same
+     * state a scrollbar is in -- drawn, clickable, and not part of the tab order.
+     *
+     * WHAT IT COSTS: the keyboard cannot press this button. That is acceptable
+     * because the transport row along the bottom already carries Play, so no
+     * function is keyboard-only unreachable. A control reachable by two routes
+     * would also want them to agree about focus, which is the coupling this type
+     * exists to avoid.
+     */
+    td_widget_t *w = alloc_widget(win, TD_WT_TOUCHART, td_rect(x, y, cols, rows), false);
 
     if (!w)
         return NULL;
@@ -686,15 +707,25 @@ static void draw_button(const td_widget_t *w, td_rect_t r, bool focused, const t
  */
 static void draw_touchart(const td_widget_t *w, td_rect_t r, bool focused, const td_theme_t *t)
 {
-    bool lit = focused || hovered(w);
-    uint8_t fg = lit ? t->focus_fg : pick(w->fg, t->button_fg);
-    uint8_t bg = lit ? t->focus_bg : pick(w->bg, t->button_bg);
+    /*
+     * DRAWN IN THE LABEL'S COLOURS, NOT A BUTTON'S, because that is what this is:
+     * text on the glass with a touch region over it. There is no frame, no
+     * focus highlight and no hover highlight -- a label does not light up when
+     * the pointer crosses it, and this should not either. The art is the whole
+     * picture.
+     *
+     * The `focused` argument is unused and always false, because the widget is
+     * not focusable. It is kept in the signature so this matches the other
+     * draw_* functions and the dispatch table stays uniform.
+     *
+     * REVERSE IS THE ONLY FEEDBACK IT GIVES, and only while a press is down: it
+     * is the one signal a touch user gets before the action fires, and it needs
+     * nothing from the caller. */
+    const uint8_t fg = pick(w->fg, t->win_fg);
+    const uint8_t bg = pick(w->bg, t->win_bg);
+    const uint8_t attr = w->pressed ? TD_REVERSE : 0;
 
-    /* A REVERSED BUTTON IS THE PRESSED STATE, and it is the only press
-     * feedback this art gets: the drawing is the caller's, so the widget cannot
-     * swap its own picture. Reversing the colours is visible on every art and
-     * needs nothing from the app. */
-    uint8_t attr = w->pressed ? TD_REVERSE : 0;
+    (void)focused;
 
     td_fill(r, ' ', fg, bg);
 
@@ -1083,8 +1114,14 @@ static bool widget_key(td_widget_t *w, const td_event_t *ev)
     bool enter_or_space = ev->key == TD_KEY_ENTER || ev->key == ' ';
     switch (w->type)
     {
+    /*
+     * NO TD_WT_TOUCHART CASE, and its absence is the design rather than an
+     * omission: widget_key() is only ever called on the focused widget, and a
+     * touch-art widget is never focusable. Adding a case here would be code that
+     * cannot run, which would then need a comment explaining why -- so the
+     * correct amount of it is none.
+     */
     case TD_WT_BUTTON:
-    case TD_WT_TOUCHART:
         if (!enter_or_space)
             return false;
         activate(w);

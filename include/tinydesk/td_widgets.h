@@ -134,7 +134,7 @@ td_widget_t *td_progress(td_window_t *win, int x, int y, int width);
 td_widget_t *td_scrollbar(td_window_t *win, int x, int y, int height, td_widget_t *target);
 
 /*
- * A control drawn as ASCII art and big enough for a finger to aim at.
+ * A LABEL WITH A TOUCH REGION OVER IT: art drawn as text, and taps that reach it.
  *
  * THE ONLY WIDGET A TOUCH ON THE FRAMEBUFFER CAN REACH. The desktop is not a
  * touch surface -- see touch.c -- because a cell is 8x16 px and a one-row
@@ -147,13 +147,23 @@ td_widget_t *td_scrollbar(td_window_t *win, int x, int y, int height, td_widget_
  * was, which is the property that kept a finger on the grid from selecting
  * list rows and dragging windows.
  *
+ * IT DOES NOT TAKE FOCUS, AND THAT IS NOT AN OPTION -- IT IS WHAT THE TYPE IS
+ * FOR. It is drawn in the window's own text colours and appears in no tab order,
+ * so a tap on it leaves the keyboard where the wearer left it: a transport
+ * button that stole focus forced a person to tab back to the file list before
+ * choosing another track. The widget layer already derives all of that from one
+ * flag, so this is the state a scrollbar is in -- drawn, clickable, not part of
+ * the tab order -- rather than a new mode.
+ *
+ * THE TRADE: the keyboard cannot reach it. Its `fn` runs on click or touch only.
+ * Where a control is wanted on the keyboard too, put a normal button beside it;
+ * a control reachable by two routes also wants them to agree about focus, which
+ * is the coupling this type avoids.
+ *
  * `art` must outlive the window: it is the caller's static storage, like a
  * caption. Rows shorter than `cols` are space-filled, and a row wider than the
  * widget is clipped rather than wrapping -- art that wrapped would draw outside
  * its own rect and the hit test would disagree with the picture.
- *
- * The widget is focusable and activates on click, Enter and Space, so a
- * keyboard user is not the loser for it being designed for a thumb.
  */
 td_widget_t *td_touchart(td_window_t *win, int x, int y, const char *const *art,
                          int rows, td_widget_fn fn, void *user);
