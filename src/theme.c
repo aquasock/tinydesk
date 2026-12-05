@@ -119,7 +119,17 @@ static const td_theme_t s_themes[] = {
         .desktop_fg = 94,             /* #875F00, dim amber pattern */
         .desktop_bg = 16,             /* #000000, true black: the pixel is off */
         .win_fg = 252,
-        .win_bg = 236,                /* #303030, a grey client area */
+          /* The theme's own slot, not a palette entry: the window body has to
+         * match the margin buttons' face exactly, and that colour (#382008, a
+         * very dark brown) is not in the standard palette at any lightness. The
+         * port defines what this index renders as -- see TD_THEME_COLOUR_SLOT.
+         *
+         * A PORT THAT DOES NOT DEFINE THE SLOT renders the standard palette's
+         * colour for 46, which is bright green. That is the cost of an exact
+         * colour in an index-only colour system, and it is paid only by a port
+         * that enables this theme: the watch defines the slot from its margin
+         * preset, and the desktop's own defaults never name it. */
+        .win_bg = TD_THEME_COLOUR_SLOT,
         .frame_fg = 240,
         .frame_active_fg = 214,       /* #FFAF00 */
         .title_fg = 16,               /* black on amber */

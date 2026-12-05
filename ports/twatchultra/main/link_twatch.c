@@ -1015,28 +1015,50 @@ static void margin_apply(int ix)
     s_margin_ix = ix;
     display_margin_colours_set(s_margin_presets[ix].fill, s_margin_presets[ix].edge,
                                s_margin_presets[ix].label);
+
+    /*
+     * THE AMBER THEME'S WINDOW BODY IS THE SAME COLOUR AS THIS FACE, so the two
+     * surfaces that make up an app on the glass are one colour rather than two
+     * near-misses. The theme names the reserved slot (TD_THEME_COLOUR_SLOT) and
+     * this is the only place that says what that slot renders as.
+     *
+     * IT FOLLOWS THE PRESET RATHER THAN BEING A CONSTANT, which is what "the same
+     * value as Edges" means: choose Slate and the window body is Slate's face,
+     * choose Amber and it is Amber's. A constant here would drift the moment a
+     * preset was edited.
+     */
+    display_theme_colour_set(s_margin_presets[ix].fill);
 }
 
 /* Read the stored choice and apply it. A missing or unreadable file leaves the
- * default showing, which is the same thing an untouched watch does. */
+ * default preset showing, which is the same thing an untouched watch does. */
 static void margin_apply_saved(void)
 {
     char path[200];
+    int ix = 0;                    /* the default, if nothing is stored */
 
     margin_path(path, sizeof(path));
 
     FILE *f = fopen(path, "r");
 
-    if (!f)
-        return;
+    if (f)
+    {
+        int stored = -1;
+        const int got = fscanf(f, "%d", &stored);
 
-    int ix = -1;
-    const int got = fscanf(f, "%d", &ix);
+        fclose(f);
 
-    fclose(f);
+        if (got == 1 && stored >= 0 && stored < MARGIN_PRESET_N)
+            ix = stored;
+    }
 
-    if (got == 1 && ix >= 0 && ix < MARGIN_PRESET_N)
-        margin_apply(ix);
+    /* ALWAYS APPLY, not only when a file was found. `margin_apply()` is also what
+     * defines the theme's reserved palette slot, and leaving that undefined would
+     * make the Amber window body render as the slot's STANDARD colour -- bright
+     * green -- on any watch that had never opened Settings. Measured against the
+     * alternative of defining it separately: one call site, no second place for
+     * the two to disagree. */
+    margin_apply(ix);
 }
 
 static int margin_count(void)

@@ -349,6 +349,18 @@ void display_margin_colours(uint16_t *fill, uint16_t *edge, uint16_t *label);
 void display_margin_colours_set(uint16_t fill, uint16_t edge, uint16_t label);
 
 /*
+ * Define what the theme's reserved palette slot renders as, in RGB565, and
+ * redraw. 0 clears it.
+ *
+ * For a theme colour that has to be an EXACT value: the desktop stores a cell's
+ * colour as a 256-colour index, so a theme field can only name a palette entry,
+ * and the palette is a fixed cube with no very dark browns or similar in it. The
+ * theme names the reserved index (TD_THEME_COLOUR_SLOT) and the port says here
+ * what that index means.
+ */
+void display_theme_colour_set(uint16_t rgb565);
+
+/*
  * Remove or restore a slot's button graphic. col is 0 left, 1 right, 2 bottom
  * strip. With on == false the slot paints black and only its label appears.
  * Same sole-writer requirement as display_margins_set().

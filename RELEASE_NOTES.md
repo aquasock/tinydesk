@@ -7,6 +7,18 @@ embedded shell. MQTT and Modbus apps connect the desktop to real projects.
 This release is a developer preview: expect rough edges, and please report
 what breaks.
 
+## New in 0.9.0
+
+* **An exact colour for a theme role (`TD_THEME_COLOUR_SLOT`):** a theme field is
+  a 256-colour index, so it can only name an entry in the standard palette — a
+  fixed 6×6×6 cube plus a grey ramp. Any colour outside that cube had to be
+  approximated by the nearest entry. Index 46 is now reserved for the board to
+  define: a theme that names it is asking for whatever colour the port says, and
+  `display_theme_colour_set()` sets it. The slot is an exact duplicate of index 10
+  in the standard palette and used by no built-in theme, so redefining it takes
+  away nothing that cannot still be reached through 10. A port that leaves it
+  undefined shows the standard colour for 46.
+
 ## New in 0.8.0
 
 * **Margin button colours (`td_margin_ops_t`):** a board can now offer named

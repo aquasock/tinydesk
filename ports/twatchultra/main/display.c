@@ -40,6 +40,7 @@
 
 #include "font8x16.h"
 #include "edges.h"
+#include "tinydesk/td.h"          /* td_full_redraw, for a palette change */
 #include "tinydesk/td_vterm.h"
 
 #define TAG "twatch-display"
@@ -464,6 +465,43 @@ uint8_t display_bus_phase(int64_t *age_ms)
  * itself.
  */
 static uint16_t s_palette[256];
+
+/*
+ * A PALETTE SLOT THE THEME MAY REDEFINE, so a theme colour can be an exact
+ * RGB565 value rather than the nearest entry of the xterm cube.
+ *
+ * The desktop stores colours as 256-colour INDICES -- `uint8_t fg, bg` in every
+ * cell -- so a theme's field can only name a palette entry, and the palette is a
+ * fixed 6x6x6 cube plus a grey ramp. A colour like #382008 (a very dark brown)
+ * simply is not in it: the cube's warm entries jump from #5F0000 to #875F00 with
+ * nothing dark in between, so asking for "the theme's background is this brown"
+ * could only be answered with the nearest grey.
+ *
+ * THAT IS A LIMIT OF THE INDEX, NOT OF THE HARDWARE, and this is the way round
+ * it: one slot is declared reserved, the theme names it, and the PORT decides
+ * what it renders as. The port already owns this table, and it is the only layer
+ * that knows the board's real colours.
+ *
+ * WHY INDEX 46. It is an exact duplicate of index 10 in the standard palette
+ * (both #00FF00) and no built-in theme uses it, so redefining it removes no
+ * colour that cannot still be reached by asking for 10 instead. Every other
+ * duplicate pair is either in the ANSI range a terminal emits for basic colour or
+ * already used by a theme. The residual cost is honest and small: a program
+ * drawing with 256-colour index 46 -- rather than ANSI green -- gets this colour
+ * while the Amber theme is selected.
+ */
+#define PALETTE_RESERVED 46
+
+static bool s_pal_reserved_set;
+static uint16_t s_pal_reserved;
+
+/* Every index-to-pixel conversion in this file goes through here, so there is one
+ * place that knows about the reserved slot rather than three that must agree. */
+static inline uint16_t palette_at(uint8_t ix)
+{
+    return (ix == PALETTE_RESERVED && s_pal_reserved_set) ? s_pal_reserved
+                                                          : s_palette[ix];
+}
 
 static void palette_init(void)
 {
@@ -974,8 +1012,8 @@ void display_cursor_draw(bool on)
 static void paint_cell(int col, int row, td_vcell_t c, bool cursor)
 {
     const uint8_t *glyph = font8x16_glyph(c.ch);
-    uint16_t fg = s_palette[c.fg];
-    uint16_t bg = s_palette[c.bg];
+    uint16_t fg = palette_at(c.fg);
+    uint16_t bg = palette_at(c.bg);
     int x0 = col * CELL_W;
     int y0 = row * CELL_H;
     int y, bit;
@@ -2410,6 +2448,28 @@ void display_margin_colours_set(uint16_t fill, uint16_t edge, uint16_t label)
 }
 
 /*
+ * Define what the theme's reserved palette slot renders as, in RGB565, and
+ * repaint. `rgb565 == 0` clears the reservation and restores the standard colour.
+ *
+ * THE FULL REPAINT IS REQUIRED, not an invalidate: the desktop caches cells and
+ * redraws only what differs from its own record, so changing the palette alone
+ * would leave every already-painted cell in the old colour until something
+ * happened to change it. Changing what an index MEANS is the one case where the
+ * whole grid has to be drawn again.
+ *
+ * It is safe at boot -- td_full_redraw() on a desktop that has not composed yet
+ * just leaves the mark set -- and that matters, because this is first called from
+ * board_apps_register() before the first frame.
+ */
+void display_theme_colour_set(uint16_t rgb565)
+{
+    s_pal_reserved_set = rgb565 != 0;
+    s_pal_reserved = rgb565;
+
+    td_full_redraw();
+}
+
+/*
  * The single answer to "is this slot a button?", asked by the painter and by the
  * touch driver.
  *
@@ -3278,8 +3338,8 @@ void display_check_cells(int *fb_bad, int *shown_bad, int *first_col, int *first
                 continue;
 
             const uint8_t *glyph = font8x16_glyph(want.ch);
-            uint16_t fg = s_palette[want.fg];
-            uint16_t bg = s_palette[want.bg];
+            uint16_t fg = palette_at(want.fg);
+            uint16_t bg = palette_at(want.bg);
             bool bad = false;
 
             for (int y = 0; y < CELL_H && !bad; y++)

@@ -411,6 +411,26 @@ const td_theme_t *td_theme(void);
 #define TD_THEME_DARK    1
 #define TD_THEME_AMBER   2
 #define TD_THEME_DEFAULT TD_THEME_DARK
+
+/*
+ * A PALETTE SLOT A THEME MAY NAME FOR AN EXACT COLOUR.
+ *
+ * A theme field is a 256-colour INDEX, so it can only name an entry that exists
+ * in the standard palette -- a fixed 6x6x6 cube plus a grey ramp. Anything not in
+ * that cube (a very dark brown, say) has no index and would have to be
+ * approximated by the nearest grey.
+ *
+ * This index is reserved instead. A theme that sets a field to it is saying
+ * "whatever colour the board has defined for this", and the port decides what
+ * that is with display_theme_colour_set(). It is 46, an exact duplicate of index
+ * 10 in the standard palette and used by no built-in theme, so redefining it
+ * takes away nothing that cannot also be reached through 10.
+ *
+ * HONEST LIMIT: while a theme using this slot is active, a program drawing with
+ * 256-colour index 46 directly -- rather than ANSI green -- gets the board's
+ * colour.
+ */
+#define TD_THEME_COLOUR_SLOT 46
 int td_theme_count(void);
 const td_theme_t *td_theme_get(int index);
 void td_theme_set(int index);
