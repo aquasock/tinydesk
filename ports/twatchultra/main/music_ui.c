@@ -1093,7 +1093,7 @@ static void launch(void)
         td_scrollbar(s_win, -1, LIST_ROWS_ABOVE, rows, s_list);
 
         /*
-         * THE PLAY/PAUSE BAND, CENTRED IN WHAT THE LIST LEFT BEHIND.
+         * THE PLAY/PAUSE BAND, ONE ROW UNDER THE LIST.
          *
          * The band between the list and the now-playing line is the space the
          * library gave up when its rows were halved, and the transport belongs
@@ -1101,11 +1101,20 @@ static void launch(void)
          * live in it now -- previous, play/pause, next -- and the row of four
          * that used to sit below is retired.
          *
-         * CENTRED, AND NOW THERE ARE THREE IN IT. The operator asked for the
-         * first control in the middle of the empty space with nothing beside
-         * it; the row that grew either side of it was written to keep this
-         * centring rather than to preserve the single button's own position --
-         * see THE ROW OF THREE below, which centres the GROUP.
+         * THE BAND SITS ONE ROW UNDER THE LIST, NOT IN THE MIDDLE OF THE GAP.
+         *
+         * It used to be centred vertically in the space between the list and the
+         * now-playing line, which left three or four blank rows above it and made
+         * the transport look like it belonged to the bottom half of the window
+         * rather than to the list it drives. The operator asked for one blank row
+         * as the gap, so the band now hangs directly off the list: `band_top` is
+         * the first row below the list, and the band starts one row after it.
+         *
+         * THE BARS BELOW FOLLOW BY CONSTRUCTION. The progress bar and the volume
+         * slider are placed from `by + PP_ROWS` rather than from the bottom edge,
+         * so moving the band moves them with it and the four rows stay a stack.
+         * The space the centring used to absorb now falls BELOW the stack, which
+         * is where it reads as margin rather than as a gap in the middle.
          *
          * IT DOES NOT RECENTRE ON A RESIZE, and that is a known and accepted
          * limit rather than an oversight: the widget set places widgets at a
@@ -1117,8 +1126,10 @@ static void launch(void)
          */
         const int band_top = LIST_ROWS_ABOVE + rows;
         const int band_bottom = client.h - LIST_ROWS_BELOW - 1;   /* last free row */
-        const int band_h = band_bottom - band_top + 1;
-        int by = band_top + (band_h - PP_ROWS) / 2;
+        int by = band_top + 1;                                    /* one blank row */
+
+        if (by + PP_ROWS - 1 > band_bottom)
+            by = band_bottom - PP_ROWS + 1;
 
         if (by < band_top)
             by = band_top;
@@ -1217,7 +1228,9 @@ static void launch(void)
     }
 
     s_now = td_label(s_win, 0, -3, 0, "");
-    s_status = td_label(s_win, 0, -2, 0, "");
+    s_message = td_label(s_win, 0, -2, 0, "");
+    td_widget_set_color(s_message, td_theme()->dim, TD_COLOR_DEFAULT);
+    s_status = td_label(s_win, 0, -1, 0, "");
     td_widget_set_color(s_status, td_theme()->dim, TD_COLOR_DEFAULT);
 
     /*
@@ -1237,13 +1250,16 @@ static void launch(void)
      * back on the glass, the band has to give something up to make room.
      *
      * THE ROW THAT IS LEFT IS THREE, anchored from the bottom edge: now-playing
-     * at -3, status at -2, the message line at -1. The band took no row from
-     * them -- it sits in the space the list gave up, which is why LIST_ROWS_BELOW
-     * counts three and not four.
+     * at -3, the message line at -2, and the STATUS at -1. The band took no row
+     * from them -- it sits in the space the list gave up, which is why
+     * LIST_ROWS_BELOW counts three and not four.
+     *
+     * THE STATUS TOOK THE LAST ROW AND THE MESSAGE MOVED UP ONE, which is a swap
+     * rather than a new row: the status is the line the wearer reads while a
+     * track plays, so it belongs against the bottom edge where it is not moving
+     * as the window is used, and the message line only appears when something
+     * failed or was refused -- a transient that is fine one row higher.
      */
-
-    s_message = td_label(s_win, 0, -1, 0, "");
-    td_widget_set_color(s_message, td_theme()->dim, TD_COLOR_DEFAULT);
 
     show_dir();
 
