@@ -87,11 +87,12 @@ idf_component_register(
 )
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)
 
-# reti.cpp is the only file in this component that talks to microReticulum, and
-# that library uses try/catch. ESP-IDF compiles C++ with exceptions off by
-# default, so this one file opts in -- and only this one, because turning them on
-# port-wide would change the unwinding tables for every other C++ unit here
-# (music_player, uac2's C++ neighbours, slotb).
+# microReticulum throws (a duplicate destination registration, a bad_alloc on a
+# send, an invalid_argument from announce), and a throw in a build with no
+# unwinder lands in ESP-IDF's __wrap___cxa_allocate_exception, which calls
+# abort(). So CONFIG_COMPILER_CXX_EXCEPTIONS=y is set in sdkconfig and applies
+# to the whole project; the -fexceptions below is what the rns component needs
+# for its OWN sources, which are compiled as third-party code.
 set_source_files_properties("reti.cpp" PROPERTIES COMPILE_OPTIONS "-fexceptions")
 
 if(TD_IS_SLOTB)

@@ -51,6 +51,7 @@
 #include "reti.h"
 
 #include <dirent.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,10 +102,12 @@ static const char *TAG = "reti";
 #define RETI_ANNOUNCE_MIN_S 1800u    /* 30 min */
 #define RETI_ANNOUNCE_MAX_S 10800u   /* 3 h */
 
-/* Internal RAM: see the header comment. Sized generously and then MEASURED --
- * reti_stack_free() reports the high-water mark so the next cycle can shrink it
- * on evidence. */
-#define RETI_TASK_STACK 24576
+/* Internal RAM: see the header comment. MEASURED at 3,408 bytes used of the
+ * 24,576 this started as, so it is cut to 16,384 -- 12,976 bytes of headroom
+ * over the high-water mark, well past the port's 2,048-byte rule, and 8 KB
+ * returned to the internal pool that the desktop's own shell stack competes
+ * for. `rns` still reports the figure, so the next cut is evidence too. */
+#define RETI_TASK_STACK 16384
 
 /* 50 ms, the same tick the Nano port uses: Reticulum::loop() is cheap, and the
  * interface's own polling wants to run often enough that a path request is not
@@ -125,7 +128,8 @@ enum
 static volatile int s_state = RETI_OFF;
 static TaskHandle_t s_task;
 static char s_fail[96];
-static char s_hash_hex[33];
+static char s_hash_hex[33];      /* identity hash */
+static char s_dest_hex[33];      /* the ANNOUNCED destination hash -- the address */
 static volatile bool s_announce_req;
 static volatile bool s_stop_req;
 /* Distinct peers, by destination hash. A fixed table rather than a container:
@@ -386,6 +390,47 @@ static std::shared_ptr<RetiAnnounceHandler> s_announce_handler;
 
 /* ----------------------------------------------------------------- helpers */
 
+/*
+ * A BOOT LOG THAT SURVIVES HAVING NO DESKTOP.
+ *
+ * Every other channel on this board needs the shell: the Log Viewer is a
+ * window, telnet authenticates through the shell, and the console is compiled
+ * out. So a node that stops the shell from starting has no way to say why. This
+ * appends one line per stage to /fs/rns.log, which lives in the littlefs
+ * `storage` partition -- and that partition can be read straight out of flash
+ * with esptool, which works whether or not the firmware is running.
+ *
+ * It writes from the node task, whose stack is internal RAM, so the flash-cache
+ * disable is safe (the same rule USB-005 records for a PSRAM stack).
+ */
+static void reti_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void reti_note(const char *fmt, ...)
+{
+    char line[160];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+
+    FILE *f = fopen(RETI_MOUNT "/rns.log", "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", line);
+    fclose(f);
+}
+
+/* The two numbers that decide whether anything else can start. `largest` is the
+ * one that matters for a task stack: an allocation needs one contiguous block,
+ * so free bytes spread across fragments do not help. */
+static void reti_note_heap(const char *where)
+{
+    reti_note("%s: int free=%u largest=%u psram free=%u", where,
+              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 static void set_fail(const char *why)
 {
     snprintf(s_fail, sizeof(s_fail), "%s", why ? why : "unknown");
@@ -462,6 +507,9 @@ static void reti_task(void *arg)
 {
     (void)arg;
 
+    reti_note("=== node task start (uptime %lld ms)", (long long)(esp_timer_get_time() / 1000));
+    reti_note_heap("task start");
+
     /* Let the desktop paint before the stack spins up: Reticulum's start() does
      * a lot of allocation and the panel should not be waiting on it. */
     vTaskDelay(pdMS_TO_TICKS(3000));
@@ -489,6 +537,7 @@ static void reti_task(void *arg)
     ESP_LOGI(TAG, "network online, starting");
 
     s_state = RETI_STARTING;
+    reti_note_heap("network online");
 
     /* The stores Reticulum opens in start(). The directories have to exist
      * before it runs, not only when the identity is first written. */
@@ -502,6 +551,7 @@ static void reti_task(void *arg)
     s_fs.init();
     RNS::Utilities::OS::register_filesystem(s_fs);
     ESP_LOGI(TAG, "filesystem registered at %s", RETI_MOUNT);
+    reti_note_heap("filesystem registered");
 
     /* Prove the adapter before Reticulum depends on it, so a write failure is
      * attributed here rather than to whatever the stack happened to be doing. */
@@ -527,6 +577,7 @@ static void reti_task(void *arg)
     s_reticulum = RNS::Reticulum();
     s_reticulum.transport_enabled(true);
     s_reticulum.start();
+    reti_note_heap("reticulum started");
     ESP_LOGI(TAG, "reticulum started, free internal=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
@@ -539,6 +590,7 @@ static void reti_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    reti_note_heap("identity ready");
     crypto_selftest();
     if ((int)s_state == RETI_FAILED)
     {
@@ -552,17 +604,21 @@ static void reti_task(void *arg)
                               RNS::Type::Destination::SINGLE, RETI_APP_NAME,
                               RETI_ASPECT);
 
-    /* TELL THE TRANSPORT THIS DESTINATION IS LOCAL, OR THE ANNOUNCE GOES
-     * NOWHERE. A transport node that is asked to send to a hash it does not
-     * hold a path for issues a PATH REQUEST instead of delivering the packet --
-     * which is exactly what the wire showed before this line existed: the node
-     * sat there asking the network where its own address was, and no announce
-     * for it ever appeared. register_destination() puts it in the local table,
-     * after which send() delivers to the interface instead of querying for a
-     * route. */
-    RNS::Transport::register_destination(s_dest);
-    ESP_LOGI(TAG, "destination %s (registered locally)",
-             s_dest.hash().toHex().c_str());
+    /* DO NOT REGISTER THIS BY HAND. `Destination`'s constructor already calls
+     * Transport::register_destination() (Destination.cpp:70), and registering a
+     * second time throws "Attempt to register an already registered
+     * destination". That throw aborted the board -- see the comment at the top
+     * of this file about exceptions. The constructor is the whole contract. */
+    /* BOTH HASHES, AND THEY ARE DIFFERENT. The identity hash names the key pair;
+     * the DESTINATION hash is derived from it plus the app name and aspects, and
+     * it is the one that appears in a peer's path table. Reporting only the
+     * identity under the label "dest" made a working announce look broken for
+     * most of a cycle. */
+    {
+        auto dh = s_dest.hash().toHex();
+        snprintf(s_dest_hex, sizeof(s_dest_hex), "%s", dh.c_str());
+    }
+    ESP_LOGI(TAG, "destination %s (identity %s)", s_dest_hex, s_hash_hex);
 
     /* THE INTERFACE. UDPInterface compiled with ARDUINO undefined, so start()
      * takes its POSIX socket path and binds 0.0.0.0:4242 -- Reticulum's own UDP
@@ -600,6 +656,7 @@ static void reti_task(void *arg)
     ESP_LOGI(TAG, "announced");
 
     s_state = RETI_ONLINE;
+    reti_note_heap("ONLINE");
     ESP_LOGI(TAG, "online, internal=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
@@ -690,7 +747,8 @@ const char *reti_state(void)
     }
 }
 
-const char *reti_hash_hex(void) { return s_hash_hex; }
+const char *reti_hash_hex(void) { return s_dest_hex; }
+const char *reti_identity_hex(void) { return s_hash_hex; }
 
 bool reti_announce(void)
 {
@@ -749,7 +807,8 @@ static int cmd_rns(tdsh_session_t *session, int argc, char **argv)
     }
 
     printf("state  %s\n", reti_state());
-    printf("dest   %s\n", s_hash_hex[0] ? s_hash_hex : "(none)");
+    printf("dest   %s\n", s_dest_hex[0] ? s_dest_hex : "(none)");
+    printf("ident  %s\n", s_hash_hex[0] ? s_hash_hex : "(none)");
     printf("peers  %d\n", s_peer_count);
     printf("ann    %u accepted\n", s_announces);
     printf("stack  %u bytes free (of %u)\n", reti_stack_free(), (unsigned)RETI_TASK_STACK);

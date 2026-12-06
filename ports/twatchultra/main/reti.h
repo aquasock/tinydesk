@@ -38,9 +38,14 @@ bool reti_up(void);
  * "starting", "online" or "failed: <why>". */
 const char *reti_state(void);
 
-/* The node's destination hash as hex, or "" before it exists. This is the
- * string a peer uses to address the watch. */
+/* The node's DESTINATION hash as hex, or "" before it exists. This is the string
+ * a peer's path table holds and the one to look for in `rnpath -t`; it is
+ * derived from the identity hash plus the app name and aspects, so the two are
+ * different values and only this one is an address. */
 const char *reti_hash_hex(void);
+
+/* The identity hash, for comparing two nodes' key pairs. Not an address. */
+const char *reti_identity_hex(void);
 
 /* Ask for an announce on the next loop pass. False when not up. */
 bool reti_announce(void);
