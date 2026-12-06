@@ -558,18 +558,47 @@ static int sb_build(sb_field_t f[SB_NFIELDS], int64_t *minute_out)
     return SB_NFIELDS;
 }
 
-/* Lay the fields out across the band: widths from the text, every field
- * centred on the band's centre row, the group centred on the chamfer. `n` is 2
- * for the date and clock and 1 for an app's claim, which is why it is a
- * parameter and not SB_NFIELDS. */
+/*
+ * THE FIELDS SHARE A BASELINE, NOT A TOP EDGE.
+ *
+ * The clock is drawn at scale 2 and the date and battery at scale 1, so one
+ * glyph row of the small font is 16 px and one of the clock's is 32. Placing both
+ * at the same TOP left the small fields floating 16 px above the clock's bottom
+ * -- visibly detached, hanging off the middle of the tall glyphs rather than
+ * sitting on the line with them.
+ *
+ * So each field is placed by its BOTTOM: the tallest field starts at SB_TOP_Y and
+ * every other one starts low enough that its last row lands on the same row. For
+ * a scale-1 field beside a scale-2 clock that is SB_TOP_Y + 16, which is one
+ * glyph row of the small font -- the "one row down" that was asked for, derived
+ * rather than typed, so it stays correct if a field's scale ever changes.
+ *
+ * THE BOTTOM IS THE STRIP'S, NOT THE BAND'S: the tallest field still ends where
+ * it did, so the clear space below the line is unchanged.
+ *
+ * WIDTHS come from the text, the GROUP is centred on the chamfer, and `n` is a
+ * parameter rather than SB_NFIELDS because an app's claim is a single field.
+ */
 static void sb_layout(const sb_field_t f[], int n, int left[], int top[])
 {
     int total = SB_GAP * (n - 1);
+    int tallest = 0;
 
     for (int i = 0; i < n; i++)
     {
         total += (int)strlen(f[i].text) * SB_FONT_W * f[i].scale;
-        top[i] = SB_TOP_Y;
+
+        const int h = SB_FONT_H * (int)f[i].scale;
+
+        if (h > tallest)
+            tallest = h;
+    }
+
+    for (int i = 0; i < n; i++)
+    {
+        const int h = SB_FONT_H * (int)f[i].scale;
+
+        top[i] = SB_TOP_Y + (tallest - h);
     }
 
     int x = SB_GLASS_CX - total / 2;
