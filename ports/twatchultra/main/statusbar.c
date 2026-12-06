@@ -98,6 +98,7 @@
 #include "font8x16.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "power.h"          /* board_battery_read, for the charging colour */
 #include "td_apps.h"
 #include "tdsh.h"
 #include "tinydesk/td_sysinfo.h"
@@ -226,6 +227,14 @@ _Static_assert(SB_MAX_W >= SB_WORST_W,
 #define SB_BG   0x0000
 #define SB_FG   0xFFFF
 
+/*
+ * THE CHARGING INK for the battery label: #00E000, a green that reads as "taking
+ * charge" without being the full-brightness #00FF00 the panel can produce -- on
+ * a strip whose other two fields are pure white, a maximum-saturation green
+ * shouts rather than informs.
+ */
+#define SB_FG_CHARGING  0x0700
+
 /* One field: its text and the scale it is drawn at. The scale is a field rather
  * than a constant because the strip has already lived through one attempt at
  * mixing sizes, and a future field may need it; today every field is SB_SCALE. */
@@ -234,6 +243,11 @@ typedef struct
 {
     char text[SB_FIELD_MAX];
     int scale;
+      /* Ink for this field's glyphs, RGB565. SB_FG (white) unless the field asks
+     * for something else -- the battery label turns green while the cell is
+     * taking charge, and that is a property of the FIELD rather than of the
+     * strip, which is why it lives here and not in a global. */
+    uint16_t fg;
 } sb_field_t;
 
 #define SB_NFIELDS     3                            /* date, clock, battery   */
@@ -492,6 +506,14 @@ static int sb_build(sb_field_t f[SB_NFIELDS], int64_t *minute_out)
 
     *minute_out = 0;
 
+    /* EVERY FIELD'S INK IS SET HERE RATHER THAN LEFT TO A ZERO-INITIALISED
+     * STRUCT: the array is a stack local and is not memset, so a field whose
+     * colour is never assigned carries whatever was on the stack. An app's claim
+     * leaves through the early return below with only f[0] filled in, which is
+     * exactly the path that would have shown random colours. */
+    for (int i = 0; i < SB_NFIELDS; i++)
+        f[i].fg = SB_FG;
+
     f[0].scale = SB_SCALE;          /* an APP'S TEXT uses this, and it is scale 2 */
     f[1].scale = SB_SCALE;          /* the clock, at the size the strip was accepted at */
     f[2].scale = 1;                 /* the battery, framebuffer size by request   */
@@ -548,13 +570,35 @@ static int sb_build(sb_field_t f[SB_NFIELDS], int64_t *minute_out)
     sb_date(f[0].text, sizeof(f[0].text), p, ok, mo, d);
     sb_clock(f[1].text, sizeof(f[1].text), p, ok, h, mi);
 
-    /* STATIC PLACEHOLDER, and that is the point of this cycle: it is four
-     * characters at scale 1 so the operator can see whether a small figure to
-     * the right of the clock reads as part of the strip or as a stray mark. It
-     * is NOT wired to the gauge yet -- doing so means calling
-     * board_battery_read() from this task, and that is the second half of the
-     * work once the shape is accepted. */
+    /* STATIC PLACEHOLDER, and that is deliberate: the operator asked for the
+     * number itself to stay static until the gauge has been through a full charge
+     * cycle, so the only thing wired to the hardware so far is the COLOUR. */
     snprintf(f[2].text, sizeof(f[2].text), "100%%");
+
+    /*
+     * GREEN WHILE CHARGING, WHITE OTHERWISE.
+     *
+     * `TD_BATT_CHARGING` is the AXP2101 saying the cell is actually taking current
+     * -- precharge, constant current or constant voltage -- and `TD_BATT_FULL` is
+     * deliberately NOT included: a cell held at 100 percent on a cable is finished,
+     * not charging, and colouring it green for as long as it stays plugged in would
+     * make the colour mean "a cable is attached" instead of "charge is going in".
+     *
+     * A FAILED READ IS WHITE. board_battery_read() returns 0 when the PMU does not
+     * answer or no cell is detected, and `state` is then 0, which is not CHARGING --
+     * so an unreadable gauge falls back to the neutral colour rather than claiming
+     * a charge that may not be happening.
+     *
+     * THE COLOUR IS PART OF THE REPAINT KEY, below, which is why the key carries
+     * `fg` as well as the text: a cable going in changes nothing else about the
+     * line, so without it the colour would not appear until the next minute.
+     */
+    {
+        td_battery_t b;
+        const bool have = board_battery_read(&b, 1) > 0;
+
+        f[2].fg = (have && b.state == TD_BATT_CHARGING) ? SB_FG_CHARGING : SB_FG;
+    }
 
     return SB_NFIELDS;
 }
@@ -719,18 +763,24 @@ static bool sb_paint(const sb_field_t f[], int n, const int left[],
             for (int c = 0; c < w; c++)
             {
                 const int x = x0 + c;
-                bool ink = false;
+                uint16_t ink = 0;
 
+                /* THE FIRST FIELD THAT INKS A PIXEL DECIDES ITS COLOUR, which is
+                 * what lets one field be green and its neighbours white in a
+                 * single push. The fields do not overlap -- sb_layout() places
+                 * them side by side -- so "first" is the only one, and the break
+                 * is what makes the colour belong to a FIELD rather than to the
+                 * strip. */
                 for (int i = 0; i < n; i++)
                 {
                     if (sb_ink(x, y, &f[i], left[i], top[i]))
                     {
-                        ink = true;
+                        ink = f[i].fg ? f[i].fg : SB_FG;
                         break;
                     }
                 }
 
-                s_band[r * w + c] = ink ? SB_FG : SB_BG;
+                s_band[r * w + c] = ink ? ink : SB_BG;
             }
         }
 
@@ -871,8 +921,9 @@ static void sb_task(void *arg)
             {
                 if (kpos >= (int)sizeof(key) - 1)
                     break;
-                kpos += snprintf(key + kpos, sizeof(key) - (size_t)kpos, "%s%s",
-                                 i ? "|" : "", f[i].text);
+                kpos += snprintf(key + kpos, sizeof(key) - (size_t)kpos, "%s%s%c",
+                                 i ? "|" : "", f[i].text,
+                                 f[i].fg == SB_FG_CHARGING ? 'g' : 'w');
                 if (kpos < 0 || kpos >= (int)sizeof(key))
                 {
                     key[sizeof(key) - 1] = '\0';
