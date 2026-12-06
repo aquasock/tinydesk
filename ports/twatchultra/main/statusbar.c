@@ -131,39 +131,40 @@ static const char *TAG = "statusbar";
 #define SB_GLYPH_H     (SB_FONT_H * SB_SCALE)       /* 32 on the glass        */
 
 /*
- * WHERE THE LINE IS CENTRED, AND WHY IT IS NOT THE GLASS CENTRE.
+ * WHERE THE LINE IS CENTRED: THE CENTRE OF THE VISIBLE BAND, NOT THE GLASS.
  *
  * The glass is 410 columns but the cuts take the corners, and the strip lives at
  * the very top where they bind hardest. The visible span at the row where ink
- * first appears -- row 10, for a scale-2 glyph block starting at row 6 -- is
- * x 70..330, which is 261 px inclusive. The glass's own centre is 205 and that
- * span's centre is 200.
+ * first appears -- row 8, for a scale-2 glyph block starting at row 6 -- is
+ * x 72..328. The glass's own centre is 205; that span's centre is 200, and 200 is
+ * where the line is now placed.
  *
- * IT IS NO LONGER CENTRED ON EITHER, AT THE OPERATOR'S DIRECTION: half a
- * character to the right. A character is SB_GLYPH_W = 16 px at scale 2, so half
- * is 8, and 200 + 8 = 208. The operator asked for exactly that offset and gave no
- * reason beyond wanting the line moved right, which is recorded here rather than
- * given a motive it did not have; the effect is to trade margin from the left cut
- * to the right.
+ * IT WAS 208 FOR SEVERAL CYCLES, WHICH IS 200 + 8 -- half a scale-2 character to
+ * the right, asked for by an operator who wanted the line moved right and gave no
+ * reason beyond that. It has been asked for back, and the measurement says the
+ * request is right: at the current three-field worst case of 232 px the two
+ * placements leave
  *
- * WHAT THAT COSTS, MEASURED RATHER THAN ESTIMATED. A host script compiled this
- * file's font table and every string sb_build() can produce, then checked each
- * inked pixel against the two chamfer lines (`x + y >= 80` and
- * `410 - x + y >= 90`). At the old centre the worst case -- a 12-hour clock with
- * a two-digit hour beside a five-character date, 224 px -- inked x 104..309 with
- * nothing outside. At 208 it inks x 112..317, still with nothing outside: 42 px
- * of clearance on the left against 13 on the right at that row. The margin is now
- * asymmetric by design, and the right side is the side with less of it, so this
- * constant is not free to raise again without re-running that check.
+ *     centre 208  inks x  92..323   clearance left 20, right  5
+ *     centre 200  inks x  84..315   clearance left 12, right 13
  *
- * Rows 6..9 are inside the band and above the worst case's ink, which is why the
- * binding row is 10 and not the band's top. Every character these strings draw
- * starts at glyph row 2 or below -- digits, letters, `-`, `/` and `:` -- so the
- * topmost ink is row 10. A glyph with ink in its first two rows would instead
- * meet the cut at row 6, where the right limit is x <= 326 rather than 330; the
- * worst case's ink reaches 317, so even that would clear by 9 px.
+ * so the old value put twenty pixels of margin on one side and five on the other.
+ * That asymmetry is what reads as "shifted right", and it is a property of the
+ * NUMBER rather than of anything the eye was misjudging.
+ *
+ * THE CLEARANCES ABOVE SUPERSEDE THE EARLIER ONES IN THIS COMMENT, which were
+ * measured against the old TWO-FIELD line of 224 px. The strip has carried three
+ * fields since the battery was added, so the widest line is 232 and every margin
+ * figure has been recomputed for it. Raising this constant again is not free: the
+ * right side had five pixels of slack at 208 and has thirteen at 200, and the
+ * chamfer takes 10 px more from the right than from the left at any given row.
+ *
+ * Rows 6 and 7 are inside the band and above the topmost ink, because every
+ * character these strings draw has its first two glyph rows blank -- digits,
+ * letters, `-`, `/` and `:`. A glyph with ink in its first two rows would meet
+ * the cut at row 6, where the band is x 74..326, 4 px narrower on each side.
  */
-#define SB_GLASS_CX    208
+#define SB_GLASS_CX    200
 
 /* Centred in the band: (43 - 32) / 2 = 5, so rows 6..37 with 6 clear below. */
 #define SB_TOP_Y       (SB_ROW_TOP + (SB_BAND_ROWS - SB_GLYPH_H) / 2)   /* 6 */
