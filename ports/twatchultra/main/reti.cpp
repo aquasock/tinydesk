@@ -60,6 +60,7 @@
 
 #include <exception>
 #include <list>
+#include <map>
 #include <string>
 
 #include "esp_heap_caps.h"
@@ -77,6 +78,8 @@ extern "C" {
 #include "tdsh_espidf.h"
 }
 
+#include <LXMF/LXMRouter.h>
+#include <LXMF/LXMessage.h>
 #include <microReticulum.h>
 #include <microReticulum/Transport.h>
 #include <microReticulum/Utilities/OS.h>
@@ -139,6 +142,23 @@ static volatile bool s_stop_req;
 #define RETI_MAX_PEERS 32
 static uint8_t s_peer_hash[RETI_MAX_PEERS][16];
 static volatile int s_peer_count;
+
+/* Peer IDENTITIES, kept so a reply can be addressed.
+ *
+ * An LXMF message to a peer needs that peer's public key to build the
+ * destination, and the only place a key arrives is an announce -- so a node that
+ * counts announces but discards their identities can hear a message and has no
+ * way to answer it. That is exactly the failure TinyNode's notes record ("every
+ * reply died on 'identity for <peer> not known'"), and its fix was the same:
+ * keep the key the announce callback already handed over. */
+static std::map<RNS::Bytes, RNS::Identity> s_peer_ids;
+
+/* The LXMF router: the mailbox. Nothing is delivered without it. */
+static LXMF::LXMRouter *s_lxmf;
+static volatile bool s_lxmf_up;
+static char s_lxmf_hex[33];
+static volatile unsigned s_msg_rx;
+static char s_last_msg[96];
 static volatile unsigned s_announces;
 
 /* Reticulum objects. Constructed with the NONE constructor and assigned later,
@@ -353,7 +373,6 @@ class RetiAnnounceHandler : public RNS::AnnounceHandler
                            const RNS::Identity &announced_identity,
                            const RNS::Bytes &app_data) override
     {
-        (void)announced_identity;
         (void)app_data;
         s_announces = s_announces + 1u;
 
@@ -378,6 +397,11 @@ class RetiAnnounceHandler : public RNS::AnnounceHandler
             {
                 memcpy(s_peer_hash[have], raw, sizeof(raw));
                 s_peer_count = have + 1;
+
+                /* Keep the key, or no reply is possible. Bounded by the table
+                 * above, so a busy mesh cannot grow this without limit. */
+                if (s_peer_ids.size() < RETI_MAX_PEERS)
+                    s_peer_ids.insert_or_assign(destination_hash, announced_identity);
             }
         }
         /* Full hash only: a short form is ambiguous across app names, and this
@@ -620,6 +644,94 @@ static void reti_task(void *arg)
     }
     ESP_LOGI(TAG, "destination %s (identity %s)", s_dest_hex, s_hash_hex);
 
+    /*
+     * THE MAILBOX. Reticulum gives the watch an ADDRESS -- something to be
+     * found at. LXMF is what gives it something to receive: a delivery
+     * destination with a message store behind it, and a cryptographic delivery
+     * proof a sender can see. The addressable hash changes when this comes up,
+     * because it is a different destination on the same identity.
+     *
+     * Storage is /fs/lxmf, made before the router is constructed because the
+     * router opens its store at construction, not on first write. */
+    mk_all("/lxmf");
+    reti_note_heap("before lxmf");
+    try
+    {
+        s_lxmf = new LXMF::LXMRouter(s_identity, "/lxmf", false);
+        s_lxmf->set_display_name("TinyDesk Watch");
+
+        s_lxmf->register_delivery_callback([](LXMF::LXMessage &msg) {
+            s_msg_rx = s_msg_rx + 1;
+            const std::string body = msg.content().toString();
+            snprintf(s_last_msg, sizeof(s_last_msg), "%.90s", body.c_str());
+
+            reti_note("LXMF RX from %s: %u bytes: %.120s",
+                      msg.source_hash().toHex().c_str(),
+                      (unsigned)msg.content().size(), body.c_str());
+            ESP_LOGI(TAG, "lxmf message from %s (%u bytes)",
+                     msg.source_hash().toHex().c_str(), (unsigned)msg.content().size());
+
+            /* ANSWER ON THE SAME TERMS. A reply arrives here as an ordinary
+             * message, so the two directions are tested by one exchange. It is
+             * OPPORTUNISTIC rather than the DIRECT default for the reason
+             * TinyNode's notes give: a short line of text fits one encrypted
+             * packet, and opportunistic needs no link back to a sender that may
+             * have announced once and gone quiet. */
+            auto it = s_peer_ids.find(msg.source_hash());
+            if (it == s_peer_ids.end())
+            {
+                reti_note("LXMF no identity for %s -- cannot reply",
+                          msg.source_hash().toHex().c_str());
+                return;
+            }
+
+            try
+            {
+                RNS::Destination reply_to(it->second, RNS::Type::Destination::OUT,
+                                          RNS::Type::Destination::SINGLE, "lxmf", "delivery");
+                const std::string text = "TinyDesk watch heard you: " + body;
+                LXMF::LXMessage reply(reply_to, s_lxmf->delivery_destination(),
+                                      RNS::Bytes((const uint8_t *)text.data(), text.size()),
+                                      RNS::bytesFromString("re"),
+                                      LXMF::Type::Message::OPPORTUNISTIC);
+                s_lxmf->handle_outbound(reply);
+                reti_note("LXMF reply queued to %s",
+                          reply_to.hash().toHex().c_str());
+            }
+            catch (const std::exception &e)
+            {
+                reti_note("LXMF reply threw: %s", e.what());
+            }
+        });
+
+        s_lxmf->register_sent_callback([](LXMF::LXMessage &m) {
+            reti_note("LXMF sent %s (%u bytes)", m.hash().toHex().c_str(),
+                      (unsigned)m.packed_size());
+        });
+        s_lxmf->register_delivered_callback([](LXMF::LXMessage &m) {
+            reti_note("LXMF DELIVERED %s", m.hash().toHex().c_str());
+        });
+        s_lxmf->register_failed_callback([](LXMF::LXMessage &m) {
+            reti_note("LXMF FAILED %s after %u attempts", m.hash().toHex().c_str(),
+                      (unsigned)m.delivery_attempts());
+        });
+
+        {
+            auto dh = s_lxmf->delivery_destination().hash().toHex();
+            snprintf(s_lxmf_hex, sizeof(s_lxmf_hex), "%s", dh.c_str());
+        }
+        reti_note_heap("lxmf router up");
+        ESP_LOGI(TAG, "lxmf delivery %s", s_lxmf_hex);
+    }
+    catch (const std::exception &e)
+    {
+        /* A mailbox that will not open is not fatal to the node: it can still
+         * hold its address and carry other traffic. Report and continue. */
+        reti_note("LXMF router failed: %s", e.what());
+        ESP_LOGE(TAG, "lxmf router failed: %s", e.what());
+        s_lxmf = nullptr;
+    }
+
     /* THE INTERFACE. UDPInterface compiled with ARDUINO undefined, so start()
      * takes its POSIX socket path and binds 0.0.0.0:4242 -- Reticulum's own UDP
      * convention, which is what lets a PC's rnsd hear this node with no
@@ -651,8 +763,22 @@ static void reti_task(void *arg)
         return;
     }
 
-    /* Announce once so the network learns the path immediately. */
+    /* Announce once so the network learns the path immediately -- both the bare
+     * destination and, once it exists, the LXMF delivery address. */
     s_dest.announce();
+    if (s_lxmf)
+    {
+        try
+        {
+            s_lxmf->announce();
+            s_lxmf_up = true;
+            reti_note("LXMF announced %s", s_lxmf_hex);
+        }
+        catch (const std::exception &e)
+        {
+            reti_note("LXMF announce failed: %s", e.what());
+        }
+    }
     ESP_LOGI(TAG, "announced");
 
     s_state = RETI_ONLINE;
@@ -671,10 +797,28 @@ static void reti_task(void *arg)
 
         s_reticulum.loop();
 
+        /* The router does its own work: decrypting inbound, proving delivery,
+         * retrying outbound. It has to be called or messages sit in the store
+         * forever and a sender never sees a delivery proof. */
+        if (s_lxmf_up)
+        {
+            try
+            {
+                s_lxmf->process_inbound();
+                s_lxmf->process_outbound();
+            }
+            catch (const std::exception &e)
+            {
+                reti_note("LXMF loop threw: %s", e.what());
+            }
+        }
+
         if (s_announce_req)
         {
             s_announce_req = false;
             s_dest.announce();
+            if (s_lxmf_up)
+                s_lxmf->announce();
             ticks = 0;
             ESP_LOGI(TAG, "re-announced on request");
         }
@@ -809,6 +953,9 @@ static int cmd_rns(tdsh_session_t *session, int argc, char **argv)
     printf("state  %s\n", reti_state());
     printf("dest   %s\n", s_dest_hex[0] ? s_dest_hex : "(none)");
     printf("ident  %s\n", s_hash_hex[0] ? s_hash_hex : "(none)");
+    printf("lxmf   %s\n", s_lxmf_hex[0] ? s_lxmf_hex : "(not up)");
+    printf("msgs   %u received%s%s\n", s_msg_rx,
+           s_last_msg[0] ? ", last: " : "", s_last_msg);
     printf("peers  %d\n", s_peer_count);
     printf("ann    %u accepted\n", s_announces);
     printf("stack  %u bytes free (of %u)\n", reti_stack_free(), (unsigned)RETI_TASK_STACK);

@@ -81,7 +81,7 @@ idf_component_register(
     EMBED_TXTFILES "${TD_BOARD_BUILTIN_CONF}"
     INCLUDE_DIRS "." "${TD_ESP_APP_DIR}"
     LDFRAGMENTS "extram.lf"
-    REQUIRES ${TD_ESP_APP_REQUIRES} st25r3916 ${TD_REQUIRES_PERSONALITY} bhy2 rns esp_driver_spi esp_driver_i2c esp_driver_gpio esp_timer
+    REQUIRES ${TD_ESP_APP_REQUIRES} st25r3916 ${TD_REQUIRES_PERSONALITY} bhy2 rns lxm esp_driver_spi esp_driver_i2c esp_driver_gpio esp_timer
     PRIV_REQUIRES usb bt esp_ringbuf
              esp_driver_i2s esp_driver_uart esp_driver_usb_serial_jtag
 )
