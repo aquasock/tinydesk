@@ -26,6 +26,29 @@
 # and on the USB mirror.
 idf_build_set_property(COMPILE_DEFINITIONS "TD_SIZE_POLL_MS=0" APPEND)
 
+# --- No reconnect-on-silence resync.
+#
+# THE SAME KIND OF FAULT AS THE SIZE POLL ABOVE, and the same file is where it
+# has to be fixed: `TD_RECONNECT_SILENCE_MS` is consulted in `src/td.c`, which
+# belongs to the shared `tinydesk` component, so it must be set here rather than
+# in `main/CMakeLists.txt`.
+#
+# The desktop treats input arriving after five seconds of quiet as a terminal
+# that has just reconnected, and answers it with `resync()` -- a full compose,
+# a terminal re-setup and an invalidated front buffer, which resends the whole
+# screen. That is right for a serial terminal, where silence means the far end
+# went away. IT IS WRONG HERE, because this board has no terminal to reconnect
+# to: its input comes from the touch controller through display.c's own td_vterm.
+# So the first tap after the watch had been sitting idle looked exactly like a
+# fresh session and repainted everything, which the operator reported as the
+# screen refreshing on the first touch after a few minutes. It had been doing
+# that since the port existed.
+#
+# 0 disables the heuristic -- the idiom td_config.h documents for this setting,
+# and the same one TD_ACK_TIMEOUT_MS uses here. The link-lost resync is a
+# separate test and still runs, so a genuinely dead link still recovers.
+idf_build_set_property(COMPILE_DEFINITIONS "TD_RECONNECT_SILENCE_MS=0" APPEND)
+
 # Frame pacing off for the same kind of reason: the mechanism assumes a remote
 # terminal on a serial line. After each frame the desktop sends ESC[5n and
 # waits for a status reply before the next frame, so a slow terminal (PuTTY)

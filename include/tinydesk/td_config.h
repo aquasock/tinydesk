@@ -166,7 +166,15 @@
 #define TD_ACK_TIMEOUT_MS 500
 #endif
 
-/* Input after this much silence is treated as a (re)connected terminal. */
+/* Input after this much silence is treated as a (re)connected terminal.
+ *
+ * 0 TURNS THE HEURISTIC OFF, which is what a board whose input never disconnects
+ * wants: on this port the "terminal" is the watch's own panel and its touch
+ * controller, so a finger arriving after a few idle minutes is not a terminal
+ * reconnecting and must not cost a full-screen resend. The test is written as a
+ * run-time `TD_RECONNECT_SILENCE_MS > 0 &&` rather than a compile-time `#if` so
+ * both behaviours stay in one expression a reader can follow, and so it matches
+ * how TD_SIZE_POLL_MS and TD_ACK_TIMEOUT_MS already use 0 for "off". */
 #ifndef TD_RECONNECT_SILENCE_MS
 #define TD_RECONNECT_SILENCE_MS 5000
 #endif

@@ -513,8 +513,17 @@ static bool read_input(term_t *t, uint32_t now)
         if (!got)
         {
              /* Input after a long silence, or while frames were being
-             * dropped, usually means a terminal has just been opened. */
-            bool silent = t->have_input && now - t->last_input_ms > TD_RECONNECT_SILENCE_MS;
+             * dropped, usually means a terminal has just been opened.
+             *
+             * THAT ASSUMPTION IS FALSE ON A BOARD WITH NO TERMINAL TO RECONNECT
+             * TO. This port's input arrives from its own touch controller, so
+             * the first tap after an idle period looked exactly like a fresh
+             * terminal and forced resync() -- a full compose plus a whole-screen
+             * resend, which the operator saw as the screen refreshing on the
+             * first touch after a few minutes. A board in that position sets
+             * TD_RECONNECT_SILENCE_MS to 0 and this short-circuits. */
+            bool silent = TD_RECONNECT_SILENCE_MS > 0 && t->have_input &&
+                          now - t->last_input_ms > TD_RECONNECT_SILENCE_MS;
             bool lost = !t->link_up && now - t->link_down_ms >= TD_LINK_LOST_MS;
             if (silent || lost)
                 t->resync_pending = true;
