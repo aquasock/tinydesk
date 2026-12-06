@@ -41,6 +41,9 @@
 #include "music_duration.h"
 #include "sound.h"
 #include "tdsh.h"
+#include "tdsh_board.h"
+#include "uac2.h"
+#include "usbhost.h"
 
 __attribute__((unused)) static const char *TAG = "music";
 
@@ -101,6 +104,9 @@ static char s_path[MUSIC_PATH_MAX];
 static TaskHandle_t s_task;
 static volatile bool s_stop;
 static volatile int s_state;
+/* Which sink the last track played to, so the status line can say it. A track
+ * that went silent is a routing question before it is a decoder question. */
+static volatile bool s_out_dac;
 /*
  * PAUSED IS A FLAG, NOT A STATE, AND THAT IS THE WHOLE DESIGN.
  *
@@ -245,6 +251,51 @@ static char s_msg[160];   /* long enough for the loader's mismatch explanation *
 static void set_msg(const char *m) { snprintf(s_msg, sizeof(s_msg), "%s", m); }
 
 /*
+ * WHERE THE SOUND GOES, AND WHY IT IS A BOARD KEY RATHER THAN A SETTING WIDGET.
+ *
+ * This board has two output paths and they cannot both be live: the built-in
+ * MAX98357A on I2S, and a USB-C audio DAC when the port is running as an OTG
+ * host. The port's role is already a saved setting (usb.host) applied at boot,
+ * so the output is one too -- `board set audio.out dac`, and a reboot is needed
+ * anyway to give the port the role the DAC needs. Unset, or anything other than
+ * "dac"/"1", means the speaker, which is what every existing watch does, so
+ * this changes nothing until it is asked for.
+ */
+static bool out_is_dac(void)
+{
+    const char *v = tdsh_board_get("audio.out");
+
+    return v && (strcasecmp(v, "dac") == 0 || strcmp(v, "1") == 0);
+}
+
+/*
+ * Write one decoded chunk to the DAC, paced by its ring.
+ *
+ * uac2_write_wait() is all-or-nothing and refuses a chunk larger than the ring,
+ * so the chunk is cut to ring frames. One send is the ordinary case -- the ring
+ * is about 500 ms and a decode chunk is 8192 frames -- but a short count must
+ * never be silent, because it reports as dropped samples with no cause.
+ */
+static size_t dac_write(const int16_t *stereo, int frames)
+{
+    const int ring = uac2_ring_frames();
+    size_t done = 0;
+
+    while (frames > 0 && ring > 0)
+    {
+        const int n = frames < ring ? frames : ring;
+        const int got = uac2_write_wait((const uint8_t *)(stereo + done * 2), n * 4,
+                                        MODFLAC_WRITE_MS);
+
+        if (got <= 0)
+            break;
+        done += (size_t)got / 4;
+        frames -= got / 4;
+    }
+    return done;
+}
+
+/*
  * THERE IS NO PER-TRACK DIAGNOSTIC FILE ANY MORE, AND ITS REMOVAL IS MEASURABLE.
  *
  * Until this cycle every track ended by writing /sd/modflac.txt: the frame and
@@ -271,6 +322,11 @@ static void play_task(void *arg)
      * paths jump to cleanup, and one of them is above the loop. Teardown is
      * only meaningful after a decoder could have been constructed. */
     bool teardown_ok = false;
+
+    /* The track's output, decided once before the SD file is opened and held
+     * for the whole track, so a board-key change mid-track cannot split a
+     * stream across two sinks. */
+    bool dac_out = false;
 
     /*
      * NO MAPPING HERE. This task runs on a PSRAM stack, and esp_partition_mmap()
@@ -303,6 +359,38 @@ static void play_task(void *arg)
     }
 
     const mod_entry_fn fn = (mod_entry_fn)modload_entry();
+
+    /*
+     * THE OUTPUT IS CHOSEN AND THE DAC IS CLAIMED BEFORE THE FILE IS OPENED, AND
+     * THAT ORDER IS THE WHOLE POINT (reference USB-005). Claiming the DAC's
+     * interface allocates its pipe and transfer-descriptor lists from internal
+     * DMA-capable RAM, and IDF ASSERTS rather than returning when that pool is
+     * short. Opening an SD file takes DMA-capable buffers of its own, so
+     * claiming after the open is the sequence that panicked in task `uac2play`
+     * on 2026-11-15. uac2_open() does the claim and the transfer allocation and
+     * keeps both, which is what makes opening here safe.
+     */
+    dac_out = out_is_dac();
+    s_out_dac = dac_out;
+
+    if (dac_out)
+    {
+        if (!usbhost_installed())
+        {
+            /* The host stack is what the DAC hangs off, and installing it now
+             * would take the USB-C port away from the PC mid-session. Refuse and
+             * say what to set: the role is read at boot. */
+            set_msg("USB is in device mode -- board set usb.host 1, then reboot");
+            s_state = 3;
+            goto done;
+        }
+        if (!uac2_open())
+        {
+            set_msg(uac2_start_error());
+            s_state = 3;
+            goto done;
+        }
+    }
 
     FILE *f = fopen(s_path, "rb");
 
@@ -421,21 +509,33 @@ static void play_task(void *arg)
                 /* A rate outside what the I2S clock can divide sensibly means
                  * the handle was not what we think it was; the common case is a
                  * better guess than a clock that will not lock. */
-                if (rate < 8000 || rate > 96000)
-                {
+                const int32_t open_rate = (rate < 8000 || rate > 96000) ? 44100 : rate;
+
+                if (open_rate != rate)
                     set_msg("odd stream rate, assuming 44100");
-                    if (!sound_stream_open(44100))
-                    {
-                        set_msg(sound_stream_error());
-                        s_state = 3;
-                        break;
-                    }
+
+                /*
+                 * THE DAC HAS A CEILING THE AMPLIFIER DOES NOT. Its transfer
+                 * buffer is sized for 48 kHz, so rate_ok() refuses anything
+                 * above it -- and a refused start would show only as a dead
+                 * stream after the interface had already been claimed. Name the
+                 * rate and the limit instead: an 88.2 or 96 kHz FLAC is a real
+                 * file a wearer may own.
+                 */
+                if (dac_out && (uint32_t)open_rate > uac2_max_rate())
+                {
+                    set_msg("track is above the DAC's 48000 Hz limit");
+                    s_state = 3;
+                    break;
                 }
-                else if (!sound_stream_open(rate))
+
+                if (dac_out ? !uac2_start_rate((uint32_t)open_rate)
+                            : !sound_stream_open(open_rate))
                 {
                     /* The specific call and its error, not a generic message:
-                     * see sound_stream_error(). */
-                    set_msg(sound_stream_error());
+                     * sound_stream_error() for I2S, uac2_start_error() for the
+                     * DAC. */
+                    set_msg(dac_out ? uac2_start_error() : sound_stream_error());
                     s_state = 3;
                     break;
                 }
@@ -493,8 +593,9 @@ static void play_task(void *arg)
                         out[i] = (int16_t)(((int32_t)(int16_t)(pcm[i] >> 16) * gain) >> 16);
                 }
 
-                const size_t got = sound_stream_write_stereo_wait(out, (int)frames,
-                                                                  MODFLAC_WRITE_MS);
+                const size_t got = dac_out ? dac_write(out, (int)frames)
+                                           : sound_stream_write_stereo_wait(
+                                                 out, (int)frames, MODFLAC_WRITE_MS);
 
                 s_frames += (uint32_t)got;
                 if (got < frames)
@@ -535,7 +636,12 @@ static void play_task(void *arg)
     if (s_state == 1)
         s_state = s_stop ? 0 : 2;
     if (started)
-        sound_stream_close();
+    {
+        if (dac_out)
+            uac2_stop();
+        else
+            sound_stream_close();
+    }
     /* Copy the handle out before it is freed: the status command reports these,
      * and they are what explain a decode that returned an error. */
     {
@@ -644,14 +750,16 @@ static int cmd_modflac(tdsh_session_t *session, int argc, char **argv)
 
     if (argc < 2)
     {
-        printf("music <file.flac> | music stop\n");
+        printf("music <file.flac> | music stop   [audio.out = %s]\n",
+               out_is_dac() ? "dac" : "speaker");
         if (s_task || s_state >= 2)
         {
-            printf("state %s, %lu frames, %lu errors, %lu short writes"
+            printf("state %s, %lu frames, %lu errors, %lu short writes, out %s"
                    "%s%s\n",
                    s_state == 1 ? "playing" : (s_state == 2 ? "done" : "error"),
                    (unsigned long)s_frames, (unsigned long)s_errors,
-                   (unsigned long)s_short, s_msg[0] ? ": " : "", s_msg);
+                   (unsigned long)s_short, s_out_dac ? "dac" : "speaker",
+                   s_msg[0] ? ": " : "", s_msg);
             /*
              * The module handle, which is what says WHY a decode failed -- and
              * what it actually parsed when one is working. While a track runs it
@@ -708,7 +816,7 @@ static int cmd_modflac(tdsh_session_t *session, int argc, char **argv)
  */
 static const tdsh_command_t s_modflac_cmd = {
     "music",
-    "music <file.flac> | music stop",
+    "music <file.flac> | music stop   (output: board set audio.out speaker|dac)",
     "Play a FLAC through the decoder in the modules partition",
     cmd_modflac,
     TDSH_CMD_INTERACTIVE,

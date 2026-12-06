@@ -1245,6 +1245,9 @@ static bool open_locked(void)
 
     if (!s_dev)
     {
+        /* Recorded, not just logged: the player reports this string, and
+         * "no error" beside a failed track is worse than useless. */
+        note_start_err("DAC not attached", ESP_ERR_NOT_FOUND);
         ESP_LOGW(TAG, "DAC %04X:%04X not attached", UAC2_VID, UAC2_PID);
         return false;
     }
@@ -1254,6 +1257,7 @@ static bool open_locked(void)
     if (usb_host_get_active_config_descriptor(s_dev, &cd) != ESP_OK || !cd ||
         !parse_config((const uint8_t *)cd, cd->wTotalLength))
     {
+        note_start_err("cannot parse the DAC's configuration", ESP_ERR_INVALID_RESPONSE);
         ESP_LOGE(TAG, "cannot parse the DAC's configuration");
         open_fail();
         return false;
@@ -1700,6 +1704,21 @@ int uac2_write_wait(const uint8_t *pcm, int len, uint32_t timeout_ms)
 uint32_t uac2_rate(void)
 {
     return s_rate;
+}
+
+uint32_t uac2_max_rate(void)
+{
+    return UAC2_MAX_RATE;
+}
+
+int uac2_ring_frames(void)
+{
+    return (int)(UAC2_RING_BYTES / UAC2_BYTES_PER_FRAME);
+}
+
+const char *uac2_start_error(void)
+{
+    return s_start_err[0] ? s_start_err : "no error";
 }
 
 bool uac2_ready(void)

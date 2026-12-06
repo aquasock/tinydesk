@@ -51,6 +51,25 @@ int uac2_write_wait(const uint8_t *pcm, int len, uint32_t timeout_ms);
 /* The rate the stream is running at. */
 uint32_t uac2_rate(void);
 
+/* The highest rate this driver will stream: 48000. The endpoint offers more and
+ * the clock lists 96000, but the transfer buffer is sized for 48 kHz (see the
+ * UAC2_MAX_RATE note in uac2.c) and rate_ok() refuses anything above it. A file
+ * player must ask before starting, because 88.2 and 96 kHz tracks exist and
+ * would otherwise fail a start with no hint that the rate was the reason. */
+uint32_t uac2_max_rate(void);
+
+/* The ring, in frames. A producer paced by uac2_write_wait() must not hand it
+ * more than this in one call: xRingbufferSend() is all-or-nothing on a byte
+ * buffer, so an oversized chunk returns 0 and looks like a full ring. */
+int uac2_ring_frames(void);
+
+/* Why the last uac2_start()/uac2_start_rate() failed, in words: the failing
+ * call and its esp_err_t. "no error" until one does. The music player reports
+ * this where it reports sound_stream_error() for the I2S path -- a start that
+ * failed is otherwise silent on the glass, which is how a claimed-but-unstarted
+ * interface hid the real cause for a whole session. */
+const char *uac2_start_error(void);
+
 void uac2_stats(uint32_t *frames, uint32_t *errors, uint32_t *underruns,
                 uint32_t *missed);
 
