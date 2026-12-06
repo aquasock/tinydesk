@@ -223,6 +223,14 @@ _Static_assert(SB_MAX_W >= SB_WORST_W,
  * Black and white, in the panel's byte order. Both are palindromic in 16 bits,
  * so no swap is needed -- noted because every other constant in this firmware has
  * to be written byte-swapped and this one silently does not.
+ *
+ * THAT ASYMMETRY IS A TRAP, and it caught this file once already: the charging
+ * green below was first written as the natural `0x0700` and appeared on the glass
+ * as DARK BLUE, because the strip reaches the panel through
+ * `display_panel_push()`, which sends its buffer RAW. The margin painter beside it
+ * calls `swap16()` per pixel, so a natural value works there and fails here. White
+ * and black hid the difference for as long as they were the only colours the
+ * strip had.
  */
 #define SB_BG   0x0000
 #define SB_FG   0xFFFF
@@ -232,8 +240,13 @@ _Static_assert(SB_MAX_W >= SB_WORST_W,
  * charge" without being the full-brightness #00FF00 the panel can produce -- on
  * a strip whose other two fields are pure white, a maximum-saturation green
  * shouts rather than informs.
+ *
+ * WRITTEN THROUGH display_swap16() SO THE VALUE ABOVE STAYS READABLE as the
+ * colour it is. Writing the swapped constant by hand would work and would be
+ * unreadable, and the next person to change the hue would have to remember to
+ * swap it themselves.
  */
-#define SB_FG_CHARGING  0x0700
+#define SB_FG_CHARGING  display_swap16(0x0700)
 
 /* One field: its text and the scale it is drawn at. The scale is a field rather
  * than a constant because the strip has already lived through one attempt at
