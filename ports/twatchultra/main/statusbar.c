@@ -168,20 +168,54 @@ static const char *TAG = "statusbar";
 /* Centred in the band: (43 - 32) / 2 = 5, so rows 6..37 with 6 clear below. */
 #define SB_TOP_Y       (SB_ROW_TOP + (SB_BAND_ROWS - SB_GLYPH_H) / 2)   /* 6 */
 
-/* Gap between the two fields: one character cell, so the spacing reads as a word
+/* Gap between two fields: one character cell, so the spacing reads as a word
  * space rather than as a kerning accident. The harness measured this against the
- * chamfer: the worst case needs 224 of the 261 px available. */
+ * chamfer: the worst case now needs 232 of the 261 px available at the binding
+ * row, which the three-field line leaves at x 92..323. */
 #define SB_GAP         SB_GLYPH_W
 
 /*
  * The band buffer is sized to the WIDEST LINE the strip can build, not to one
- * field, because the whole line is pushed as one rectangle -- see sb_paint(). The
- * widest line is the 12-hour clock's eight cells (128 px) plus the gap plus the
- * date's five (80 px), which is 224 px. 224 x 4 x 2 is 1,792 bytes.
+ * field, because the whole line is pushed as one rectangle -- see sb_paint().
+ *
+ * THIS WAS 224 AND THAT WAS EXACTLY THE TWO-FIELD LINE: date at scale 2 (five
+ * cells, 80 px) + gap + clock at scale 2 (eight cells, 128 px). Adding the
+ * battery made the worst case date-at-scale-1 (40) + gap + clock (128) + gap +
+ * battery (32) = 232, and because sb_paint() REFUSES a rectangle wider than this
+ * constant, every push of the real text returned false: the strip painted once
+ * at boot with the `--/--` placeholders, which are only 184 px and fitted, and
+ * never updated again. The minute rollover fired correctly, the text was built
+ * correctly, the timezone and clock were both readable -- the push was simply
+ * rejected 232 > 224 every time, and nothing logged it because logs reach no
+ * port on this board.
+ *
+ * 240 LEAVES EIGHT PIXELS OF SLACK over the 232 the three fields need, and
+ * 240 x 4 x 2 is 1,920 bytes, which is 128 more than before. IF A FOURTH FIELD
+ * IS EVER ADDED, SIZE THIS FIRST: the failure is silent and looks like the clock
+ * being broken rather than like a buffer being too small.
  */
-#define SB_MAX_W       224
+#define SB_MAX_W       240
 #define SB_PUSH_ROWS   4
 static uint16_t s_band[SB_MAX_W * SB_PUSH_ROWS];
+
+/*
+ * THE WIDEST LINE THE THREE FIELDS CAN MAKE, AND THE ASSERTION THAT THE BAND
+ * HOLDS IT.
+ *
+ * This is the check that would have caught the fault above at build time. The
+ * numbers are the widest each field can render -- the date's five cells at scale
+ * 1, the clock's eight ("12:34 PM") at scale 2, the battery's four at scale 1 --
+ * plus one gap between each pair. Anything that makes a field longer or scales it
+ * up breaks the build instead of silently refusing to paint.
+ *
+ * IT IS A LOWER BOUND, not a proof: a translated or differently formatted date
+ * could be longer than five cells. It is enough to catch the shape of mistake
+ * that happened here, which was adding a field without resizing the buffer.
+ */
+#define SB_WORST_W  (SB_FONT_W * (5 * 1 + 8 * SB_SCALE + 4 * 1) + 2 * SB_GAP)
+
+_Static_assert(SB_MAX_W >= SB_WORST_W,
+               "SB_MAX_W is smaller than the widest line the fields can build");
 
 /*
  * Black and white, in the panel's byte order. Both are palindromic in 16 bits,
