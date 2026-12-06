@@ -84,6 +84,20 @@ bool board_haptic_power_on(void);
  * an SoC GPIO. Must run before touch_init() talks to 0x1A. */
 bool board_touch_reset_release(void);
 
+/* Power the LoRa radio module by raising XL9555 P05.
+ *
+ * MUST RUN BEFORE ANYTHING TOUCHES THE RADIO OVER SPI. The module's switch is
+ * on the expander and a PCA9555 comes up with every pin an input, so on a cold
+ * boot the radio is dark even though its PMU rail (ALDO3) is generating. An
+ * unpowered SX126x answers nothing and its MISO returns whatever the line
+ * drifts to, which looks like a dead part or a wrong chip select. */
+bool board_lora_power_on(void);
+
+/* Drive the radio's switch to a chosen level. The polarity is not established,
+ * so a probe that is deciding whether the module wants P05 high or low needs
+ * both; everything else should call board_lora_power_on(). */
+bool board_lora_switch(bool on);
+
 /* Install the GPIO interrupt service, once, for every driver that wants one.
  *
  * IDEMPOTENT, AND THAT IS THE POINT. `gpio_install_isr_service()` logs at ERROR

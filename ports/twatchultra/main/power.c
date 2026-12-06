@@ -32,6 +32,7 @@
 
 #define DISP_EN_BIT     7       /* P07: the display rail's switch */
 #define DRV_EN_BIT      6       /* P06: the haptic driver's rail */
+#define LORA_EN_BIT     5       /* P05: the LoRa radio module's switch */
 
 /*
  * THE HAPTIC RAIL IS A SEPARATE SWITCH AND IT IS OFF AT BOOT.
@@ -743,6 +744,42 @@ bool board_haptic_power_on(void)
     bool ok = xl_pin_high(DRV_EN_BIT);
 
     ESP_LOGI(TAG, "haptic rail P%02d %s", DRV_EN_BIT, ok ? "on" : "FAILED");
+    return ok;
+}
+
+/* Power the LoRa radio by raising XL9555 P05.
+ *
+ * THE RADIO'S SWITCH IS ON THE EXPANDER, NOT ON THE PMU, AND THAT COST THIS
+ * PROJECT A PROBE. The Linux-era device tree in the Escapement archive says it
+ * plainly: "P05 enables the radio module (LoRa / SX1262). It comes up as an
+ * input, and nothing else in the tree drives it, so the radio has never been
+ * powered while the SPI probe ran." The PMU's ALDO3 is the radio's supply rail
+ * and it is already up at 3.3 V, which is exactly why checking only the PMU
+ * looked like the rail was fine: the supply is generating and the switch
+ * downstream of it is open.
+ *
+ * A PCA9555 comes up with every pin an INPUT (BRD-006), so on a cold boot the
+ * radio is unpowered until something drives P05. Every SPI read then returns a
+ * byte with no relation to the part -- measured as 0xAA repeated across a whole
+ * transfer -- which reads like a dead chip or a wrong chip select and is
+ * neither.
+ *
+ * Same two-step as the other expander-raised peripherals: configure the pin as
+ * an output, then drive the latch. Idempotent, and it leaves the other pins
+ * alone -- P06 and P07 in particular, which the haptic and the display run
+ * from. */
+bool board_lora_switch(bool on)
+{
+    return xl_pin_set(LORA_EN_BIT, on);
+}
+
+bool board_lora_power_on(void)
+{
+    const bool ok = xl_pin_high(LORA_EN_BIT);
+
+    ESP_LOGI(TAG, "lora rail P%02d %s", LORA_EN_BIT, ok ? "on" : "FAILED");
+    if (ok)
+        vTaskDelay(pdMS_TO_TICKS(20));   /* the module's own supply settle */
     return ok;
 }
 

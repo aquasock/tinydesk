@@ -50,6 +50,7 @@
 #include "haptic.h"
 #include "gps.h"
 #include "nfc.h"
+#include "loraprobe.h"
 #include "sound.h"
 #include "maps.h"
 #include "nes.h"
@@ -590,6 +591,10 @@ bool link_init(void)
 
     if (!nfc_register_command())
         ESP_LOGW(TAG, "nfc command did not register");
+
+    /* The LoRa radio's part id: nothing else in this port has ever touched it. */
+    if (!loraprobe_register_command())
+        ESP_LOGW(TAG, "loraprobe command did not register");
 
     if (!gps_register_command())
         ESP_LOGW(TAG, "gps command did not register");
