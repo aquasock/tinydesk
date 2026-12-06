@@ -16,6 +16,6 @@
 # `app` is the size of the app image these numbers were measured against, so
 # check_addr_fresh.py can refuse to link a module for a different app instead of
 # leaving the loader to catch it on the board.
-inst=0x42aa0000
-data=0x3cca0000
-app=2824448
+inst=0x42b30000
+data=0x3cd30000
+app=3368048

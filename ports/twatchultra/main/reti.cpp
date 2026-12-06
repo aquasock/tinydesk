@@ -1,0 +1,773 @@
+/*
+ * reti.cpp - a Reticulum node on the watch, over WiFi.
+ *
+ * WHAT THIS IS. The smallest thing that puts this watch on a real Reticulum
+ * network: an identity that persists, transport, and microReticulum's UDP
+ * interface. A peer running `rnsd` on the same network should see the watch's
+ * destination hash in its path table and be able to address it.
+ *
+ * WHAT IT IS NOT, deliberately. No LXMF (messaging), no LoRa interface, no
+ * commands, no sensors. Each of those is a separate cycle with its own failure
+ * surface, and the point of this one is that the stack itself works on this
+ * board before anything is layered on it.
+ *
+ * THREE THINGS HERE WERE PAID FOR ON THE NANO ESP32 PORT AND ARE CARRIED OVER
+ * RATHER THAN REDISCOVERED. They are in third_party/microReticulum's own
+ * comments and in TinyNode's ports/nanoesp32/NODE.md:
+ *
+ *   1. DO NOT DEFINE ARDUINO. The component sets no such define, which is what
+ *      makes ArduinoJson compile against std::string instead of its Arduino
+ *      String/Stream/PROGMEM mode, and what makes Utilities/OS.h take its POSIX
+ *      branch. Defining it takes the error count from a handful to hundreds.
+ *
+ *   2. THE FILESYSTEM MUST BE REGISTERED BEFORE Reticulum::start(). start() is
+ *      what opens the stores, and a missing adapter does not fail -- it faults
+ *      in a reboot loop. That cost the Nano port 293 boots in one log before it
+ *      was found, so the registration is the first thing after the directories,
+ *      and the state is only advanced once it has happened.
+ *
+ *   3. Reticulum::storagepath() DOES NOT WORK. The constructor assigns "." and
+ *      "./cache" to the static arrays after any setter call, so an override is
+ *      gone before start() reads it. The adapter below prefixes relative paths
+ *      with the mount point instead, which is the mechanism that actually
+ *      works.
+ *
+ * AND ONE THING IS EASIER HERE. The Nano port had to bring WiFi up itself
+ * (esp_wifi_init, then an explicit esp_wifi_connect -- setting the config alone
+ * did not associate). This port already owns WiFi in ports/esp_idf/app/
+ * net_esp.c, and UDPInterface compiles to its POSIX socket path, which lwIP
+ * serves. So there is no WiFi code here: this node waits for the link that
+ * something else already established.
+ *
+ * THE TASK STACK IS INTERNAL RAM, NOT PSRAM, AND THAT IS NOT AN OVERSIGHT.
+ * Reticulum writes its identity, its path store and its known destinations to
+ * littlefs, and every flash write disables the cache. A task running from a
+ * PSRAM stack cannot be executing while that happens (the rule USB-005 records
+ * for the USB tasks), so a node that persists anything has to run on an
+ * internal stack. The cost is real on a board where internal RAM is the scarce
+ * pool, which is why the size is reported by `rns` from the stack's own
+ * high-water mark rather than being trusted.
+ */
+#include "reti.h"
+
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <exception>
+#include <list>
+#include <string>
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "tdsh.h"
+#include "tdsh_board.h"
+
+extern "C" {
+#include "tdsh_espidf.h"
+}
+
+#include <microReticulum.h>
+#include <microReticulum/Transport.h>
+#include <microReticulum/Utilities/OS.h>
+#include <microReticulum/Identity.h>
+
+#include "UDPInterface.h"
+
+static const char *TAG = "reti";
+
+/* Reticulum's mount point on this port. TDSH_MOUNT_POINT is "/fs" (tdsh.h), the
+ * same value the Nano port used, so the adapter below is the same shape. */
+#define RETI_MOUNT "/fs"
+
+/* Relative to the mount: "/identity" lands on /fs/identity. */
+#define RETI_IDENTITY_FILE "/identity"
+
+/* The destination this node announces. app_name and aspects are what make the
+ * hash stable and addressable; they are not secrets. */
+#define RETI_APP_NAME "tinydesk"
+#define RETI_ASPECT   "watch"
+
+/* Re-announce on a random schedule so watches in earshot do not synchronise. */
+#define RETI_ANNOUNCE_MIN_S 1800u    /* 30 min */
+#define RETI_ANNOUNCE_MAX_S 10800u   /* 3 h */
+
+/* Internal RAM: see the header comment. Sized generously and then MEASURED --
+ * reti_stack_free() reports the high-water mark so the next cycle can shrink it
+ * on evidence. */
+#define RETI_TASK_STACK 24576
+
+/* 50 ms, the same tick the Nano port uses: Reticulum::loop() is cheap, and the
+ * interface's own polling wants to run often enough that a path request is not
+ * delayed noticeably. */
+#define RETI_TICK_MS 50
+
+/* -------------------------------------------------------------------- state */
+
+enum
+{
+    RETI_OFF = 0,
+    RETI_WAIT_NET,
+    RETI_STARTING,
+    RETI_ONLINE,
+    RETI_FAILED,
+};
+
+static volatile int s_state = RETI_OFF;
+static TaskHandle_t s_task;
+static char s_fail[96];
+static char s_hash_hex[33];
+static volatile bool s_announce_req;
+static volatile bool s_stop_req;
+/* Distinct peers, by destination hash. A fixed table rather than a container:
+ * the announce handler runs on the node task and a bounded table means a busy
+ * mesh cannot grow this without limit. 32 is well past what a watch needs to
+ * answer "is this node hearing anyone?". */
+#define RETI_MAX_PEERS 32
+static uint8_t s_peer_hash[RETI_MAX_PEERS][16];
+static volatile int s_peer_count;
+static volatile unsigned s_announces;
+
+/* Reticulum objects. Constructed with the NONE constructor and assigned later,
+ * so a static-init order problem cannot bite before main runs. */
+static RNS::Reticulum s_reticulum({RNS::Type::NONE});
+static RNS::Identity s_identity({RNS::Type::NONE});
+static RNS::Destination s_dest({RNS::Type::NONE});
+static RNS::Interface s_udp({RNS::Type::NONE});
+
+/* ------------------------------------------------------- the file adapter */
+
+/*
+ * microStore needs a FileSystemImpl, and Reticulum works in RELATIVE paths:
+ * storagepath() is ".", the cache "./cache", the path store "./path_store/".
+ * This adapter prefixes each one with the mount point, which is the mechanism
+ * that actually works (see point 3 in the header comment).
+ *
+ * microStore ships a POSIX adapter, but it is written for Arduino: its header
+ * includes LittleFS.h under ESP32 and brace-initialises a struct stat in a way a
+ * -Werror build rejects. This is a small stdio implementation of only the calls
+ * Reticulum makes.
+ */
+class RetiFile : public microStore::FileImpl
+{
+  public:
+    RetiFile(FILE *fp, const std::string &name) : _fp(fp), _name(name) {}
+    ~RetiFile() override { close(); }
+
+  protected:
+    const char *name() const override { return _name.c_str(); }
+    size_t size() const override
+    {
+        if (!_fp)
+            return 0;
+        const long here = ftell(_fp);
+        fseek(_fp, 0, SEEK_END);
+        const long end = ftell(_fp);
+        fseek(_fp, here, SEEK_SET);
+        return end > 0 ? (size_t)end : 0;
+    }
+    void close() override
+    {
+        if (_fp)
+        {
+            fclose(_fp);
+            _fp = nullptr;
+        }
+    }
+    /* microStore's signatures, not Arduino's: read() returns size_t, and there
+     * is no print/println here -- those live on Print, which File extends, not
+     * on FileImpl. */
+    size_t read(uint8_t *buffer, size_t size) override
+    {
+        return _fp ? fread(buffer, 1, size, _fp) : 0;
+    }
+    int read() override
+    {
+        if (!_fp)
+            return -1;
+        const int c = fgetc(_fp);
+        if (c != EOF)
+            ungetc(c, _fp);
+        return c;
+    }
+    size_t write(const uint8_t *buffer, size_t size) override
+    {
+        return _fp ? fwrite(buffer, 1, size, _fp) : 0;
+    }
+    size_t write(uint8_t ch) override
+    {
+        return _fp ? fwrite(&ch, 1, 1, _fp) : 0;
+    }
+    int available() override
+    {
+        if (!_fp)
+            return 0;
+        const long here = ftell(_fp);
+        fseek(_fp, 0, SEEK_END);
+        const long end = ftell(_fp);
+        fseek(_fp, here, SEEK_SET);
+        return end > here ? (int)(end - here) : 0;
+    }
+    int peek() override
+    {
+        if (!_fp)
+            return -1;
+        const int c = fgetc(_fp);
+        if (c != EOF)
+            ungetc(c, _fp);
+        return c;
+    }
+    size_t tell() override { return _fp ? (size_t)ftell(_fp) : 0; }
+    long seek(uint32_t pos, microStore::SeekMode mode) override
+    {
+        const int whence = mode == microStore::SeekModeSet   ? SEEK_SET
+                           : mode == microStore::SeekModeCur ? SEEK_CUR
+                                                             : SEEK_END;
+        return _fp && fseek(_fp, (long)pos, whence) == 0 ? (long)pos : -1;
+    }
+    void flush() override
+    {
+        if (_fp)
+            fflush(_fp);
+    }
+    bool isValid() const override { return _fp != nullptr; }
+
+  private:
+    FILE *_fp;
+    std::string _name;
+};
+
+class RetiFileSystem : public microStore::FileSystemImpl
+{
+  public:
+    explicit RetiFileSystem(const char *mount) : _mount(mount) {}
+
+    bool init(bool reformatOnFail = true) override
+    {
+        (void)reformatOnFail;
+        return true;
+    }
+
+    microStore::File open(const char *path, microStore::File::Mode mode,
+                          const bool create = false) override
+    {
+        using M = microStore::File;
+        const char *m = mode == M::ModeRead         ? "rb"
+                        : mode == M::ModeWrite      ? (create ? "wb" : "r+b")
+                        : mode == M::ModeAppend     ? "ab"
+                        : mode == M::ModeReadAppend ? "a+b"
+                                                    : "r+b";
+        FILE *fp = fopen(full(path).c_str(), m);
+
+        /* microStore's writeFile() calls open(ModeWrite) with create=false and
+         * EXPECTS it to create. "r+b" fails on a missing file, so a write that
+         * should have created the identity silently returns zero bytes --
+         * carried over from the Nano port, where this was found the hard way. */
+        if (!fp && mode != M::ModeRead)
+            fp = fopen(full(path).c_str(), "w+b");
+
+        return microStore::File(fp ? new RetiFile(fp, path ? path : "") : nullptr);
+    }
+
+    bool exists(const char *path) override
+    {
+        struct stat st;
+        return stat(full(path).c_str(), &st) == 0;
+    }
+    bool remove(const char *path) override { return ::remove(full(path).c_str()) == 0; }
+    bool rename(const char *from, const char *to) override
+    {
+        return ::rename(full(from).c_str(), full(to).c_str()) == 0;
+    }
+    bool mkdir(const char *path) override
+    {
+        return ::mkdir(full(path).c_str(), 0755) == 0;
+    }
+    bool rmdir(const char *path) override { return ::rmdir(full(path).c_str()) == 0; }
+    bool isDirectory(const char *path) override
+    {
+        struct stat st;
+        return stat(full(path).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    }
+    std::list<std::string> listDirectory(const char *path,
+                                        Callbacks::DirectoryListing callback = nullptr) override
+    {
+        std::list<std::string> out;
+        DIR *d = opendir(full(path).c_str());
+        if (!d)
+            return out;
+        struct dirent *e;
+        while ((e = readdir(d)) != nullptr)
+        {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+                continue;
+            out.push_back(e->d_name);
+            if (callback)
+                callback(e->d_name);
+        }
+        closedir(d);
+        return out;
+    }
+    size_t storageSize() override { return 0; }
+    size_t storageAvailable() override { return 0; }
+
+  private:
+    std::string full(const char *path) const
+    {
+        std::string p(path ? path : "");
+        if (p.rfind("./", 0) == 0)
+            p = p.substr(1);              /* "./x" -> "/x" */
+        else if (p.empty() || p[0] != '/')
+            p = "/" + p;                  /* "x"    -> "/x" */
+        return _mount + p;
+    }
+
+    std::string _mount;
+};
+
+static microStore::FileSystem s_fs;
+
+/* ------------------------------------------------------------ announce sink */
+
+/* Every announce that validates and enters the path table fires this. Counting
+ * them is what separates "the network is silent" from "announces arrive and the
+ * path table is full" -- Transport::announces_received() counts packets that
+ * arrived, which is a different number. */
+class RetiAnnounceHandler : public RNS::AnnounceHandler
+{
+  public:
+    void received_announce(const RNS::Bytes &destination_hash,
+                           const RNS::Identity &announced_identity,
+                           const RNS::Bytes &app_data) override
+    {
+        (void)announced_identity;
+        (void)app_data;
+        s_announces = s_announces + 1u;
+
+        /* New peer? The table is linear and small; a broadcast announce storm
+         * costs 32 comparisons, which is nothing against the crypto that just
+         * validated it. */
+        uint8_t raw[16];
+        const size_t n = destination_hash.size() < sizeof(raw) ? destination_hash.size()
+                                                              : sizeof(raw);
+        memcpy(raw, destination_hash.data(), n);
+        if (n == sizeof(raw))
+        {
+            int found = 0;
+            const int have = s_peer_count;
+            for (int i = 0; i < have && i < RETI_MAX_PEERS; i++)
+                if (memcmp(s_peer_hash[i], raw, sizeof(raw)) == 0)
+                {
+                    found = 1;
+                    break;
+                }
+            if (!found && have < RETI_MAX_PEERS)
+            {
+                memcpy(s_peer_hash[have], raw, sizeof(raw));
+                s_peer_count = have + 1;
+            }
+        }
+        /* Full hash only: a short form is ambiguous across app names, and this
+         * is the field a peer's path lookup resolves. */
+        ESP_LOGI(TAG, "announce %s", destination_hash.toHex().c_str());
+    }
+};
+
+static std::shared_ptr<RetiAnnounceHandler> s_announce_handler;
+
+/* ----------------------------------------------------------------- helpers */
+
+static void set_fail(const char *why)
+{
+    snprintf(s_fail, sizeof(s_fail), "%s", why ? why : "unknown");
+    s_state = RETI_FAILED;
+    ESP_LOGE(TAG, "failed: %s", s_fail);
+}
+
+/* mkdir that treats "already there" as success. */
+static void mk_all(const char *rel)
+{
+    char abs[96];
+    snprintf(abs, sizeof(abs), RETI_MOUNT "%s", rel);
+    mkdir(abs, 0755);
+}
+
+/* Load the identity, or make one. The existence check is not belt-and-braces:
+ * Identity::from_file() on a MISSING file returns an object that is truthy but
+ * uninitialised, and hashing it faults -- so asking the filesystem first is the
+ * only safe order. */
+static bool load_identity(void)
+{
+    char abs[96];
+    snprintf(abs, sizeof(abs), RETI_MOUNT "%s", RETI_IDENTITY_FILE);
+
+    struct stat st;
+    if (stat(abs, &st) == 0)
+    {
+        s_identity = RNS::Identity::from_file(RETI_IDENTITY_FILE);
+        ESP_LOGI(TAG, "identity loaded from %s", RETI_IDENTITY_FILE);
+    }
+
+    if (!s_identity)
+    {
+        s_identity = RNS::Identity();
+        if (!s_identity.to_file(RETI_IDENTITY_FILE))
+            ESP_LOGE(TAG, "identity could not be persisted -- the hash will change "
+                          "at every boot and no peer can address this node");
+        else
+            ESP_LOGI(TAG, "identity created at %s", RETI_IDENTITY_FILE);
+    }
+
+    if (!s_identity)
+        return false;
+
+    /* toHex() returns a temporary, so it is copied while it is alive. */
+    auto h = s_identity.hash().toHex();
+    snprintf(s_hash_hex, sizeof(s_hash_hex), "%s", h.c_str());
+    ESP_LOGI(TAG, "identity %s", s_hash_hex);
+    return true;
+}
+
+/* A sign/verify round trip. A broken verifier does not report an error -- it
+ * makes the network look empty, with zero paths and no known peers forever --
+ * so one line here turns that into a visible failure instead of a mystery. */
+static void crypto_selftest(void)
+{
+    static const uint8_t data[] = "reticulum self test";
+    RNS::Bytes msg(data, sizeof(data) - 1);
+    RNS::Bytes other((const uint8_t *)"reticulum self tesT", sizeof(data) - 1);
+
+    RNS::Bytes sig = s_identity.sign(msg);
+    const bool ok = s_identity.validate(sig, msg);
+    const bool rejects = !s_identity.validate(sig, other);
+    ESP_LOGI(TAG, "crypto: sig=%u verify=%d tampered_rejected=%d",
+             (unsigned)sig.size(), (int)ok, (int)rejects);
+
+    if (!ok || !rejects)
+        set_fail("crypto self test failed");
+}
+
+/* --------------------------------------------------------------- the task */
+
+static void reti_task(void *arg)
+{
+    (void)arg;
+
+    /* Let the desktop paint before the stack spins up: Reticulum's start() does
+     * a lot of allocation and the panel should not be waiting on it. */
+    vTaskDelay(pdMS_TO_TICKS(3000));
+
+    /* WAIT FOR THE LINK SOMEONE ELSE OWNS. This port's WiFi is net_esp.c's; the
+     * node does not configure or associate, it just waits. Ten minutes of
+     * patience covers a watch that boots before the access point is awake. */
+    s_state = RETI_WAIT_NET;
+    for (int waited = 0; !tdsh_network_is_online(); waited += 1000)
+    {
+        if (s_stop_req)
+        {
+            s_state = RETI_OFF;
+            vTaskDelete(NULL);
+            return;
+        }
+        if (waited >= 600000)
+        {
+            set_fail("no network after 10 minutes");
+            vTaskDelete(NULL);
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ESP_LOGI(TAG, "network online, starting");
+
+    s_state = RETI_STARTING;
+
+    /* The stores Reticulum opens in start(). The directories have to exist
+     * before it runs, not only when the identity is first written. */
+    mk_all("/storage");
+    mk_all("/path_store");
+    mk_all("/cache");
+    mk_all("/reticulum");
+
+    /* THE REGISTRATION ORDER IS LOAD-BEARING. See point 2 in the header. */
+    s_fs = new RetiFileSystem(RETI_MOUNT);
+    s_fs.init();
+    RNS::Utilities::OS::register_filesystem(s_fs);
+    ESP_LOGI(TAG, "filesystem registered at %s", RETI_MOUNT);
+
+    /* Prove the adapter before Reticulum depends on it, so a write failure is
+     * attributed here rather than to whatever the stack happened to be doing. */
+    {
+        microStore::File probe =
+            s_fs.open("/reti-probe.txt", microStore::File::ModeWrite, true);
+        const bool opened = probe.isValid();
+        const size_t wrote = opened ? probe.write((const uint8_t *)"probe", 5) : 0;
+        probe.close();
+        struct stat pst;
+        const bool on_disk = stat(RETI_MOUNT "/reti-probe.txt", &pst) == 0;
+        ESP_LOGI(TAG, "adapter: open=%d write=%u file=%d", (int)opened,
+                 (unsigned)wrote, (int)on_disk);
+        if (wrote != 5 || !on_disk)
+        {
+            set_fail("filesystem adapter cannot write");
+            vTaskDelete(NULL);
+            return;
+        }
+    }
+
+    ESP_LOGI(TAG, "constructing reticulum");
+    s_reticulum = RNS::Reticulum();
+    s_reticulum.transport_enabled(true);
+    s_reticulum.start();
+    ESP_LOGI(TAG, "reticulum started, free internal=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
+    s_announce_handler = std::make_shared<RetiAnnounceHandler>();
+    RNS::Transport::register_announce_handler(s_announce_handler);
+
+    if (!load_identity())
+    {
+        set_fail("identity could not be created");
+        vTaskDelete(NULL);
+        return;
+    }
+    crypto_selftest();
+    if ((int)s_state == RETI_FAILED)
+    {
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* The node's own address. IN because this is a destination this node
+     * receives on; SINGLE because it has one key pair. */
+    s_dest = RNS::Destination(s_identity, RNS::Type::Destination::IN,
+                              RNS::Type::Destination::SINGLE, RETI_APP_NAME,
+                              RETI_ASPECT);
+
+    /* TELL THE TRANSPORT THIS DESTINATION IS LOCAL, OR THE ANNOUNCE GOES
+     * NOWHERE. A transport node that is asked to send to a hash it does not
+     * hold a path for issues a PATH REQUEST instead of delivering the packet --
+     * which is exactly what the wire showed before this line existed: the node
+     * sat there asking the network where its own address was, and no announce
+     * for it ever appeared. register_destination() puts it in the local table,
+     * after which send() delivers to the interface instead of querying for a
+     * route. */
+    RNS::Transport::register_destination(s_dest);
+    ESP_LOGI(TAG, "destination %s (registered locally)",
+             s_dest.hash().toHex().c_str());
+
+    /* THE INTERFACE. UDPInterface compiled with ARDUINO undefined, so start()
+     * takes its POSIX socket path and binds 0.0.0.0:4242 -- Reticulum's own UDP
+     * convention, which is what lets a PC's rnsd hear this node with no
+     * special configuration beyond a UDP interface on the same port. */
+    try
+    {
+        s_udp = new UDPInterface();
+        s_udp.mode(RNS::Type::Interface::MODE_GATEWAY);
+        RNS::Transport::register_interface(s_udp);
+        const bool up = s_udp.start();
+        ESP_LOGI(TAG, "udp interface start=%d", (int)up);
+        if (!up)
+        {
+            set_fail("UDP interface did not start");
+            vTaskDelete(NULL);
+            return;
+        }
+    }
+    catch (const std::exception &e)
+    {
+        set_fail(e.what());
+        vTaskDelete(NULL);
+        return;
+    }
+    catch (...)
+    {
+        set_fail("interface threw");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* Announce once so the network learns the path immediately. */
+    s_dest.announce();
+    ESP_LOGI(TAG, "announced");
+
+    s_state = RETI_ONLINE;
+    ESP_LOGI(TAG, "online, internal=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
+    uint32_t ticks = 0;
+    uint32_t next_announce_s = RETI_ANNOUNCE_MIN_S +
+                               (esp_random() % (RETI_ANNOUNCE_MAX_S - RETI_ANNOUNCE_MIN_S));
+
+    for (;;)
+    {
+        if (s_stop_req)
+            break;
+
+        s_reticulum.loop();
+
+        if (s_announce_req)
+        {
+            s_announce_req = false;
+            s_dest.announce();
+            ticks = 0;
+            ESP_LOGI(TAG, "re-announced on request");
+        }
+        else if (ticks / 20 >= next_announce_s)
+        {
+            next_announce_s = RETI_ANNOUNCE_MIN_S +
+                              (esp_random() % (RETI_ANNOUNCE_MAX_S - RETI_ANNOUNCE_MIN_S));
+            ticks = 0;
+            s_dest.announce();
+            ESP_LOGI(TAG, "re-announced (next in %us)", (unsigned)next_announce_s);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(RETI_TICK_MS));
+        ticks++;
+    }
+
+    /* Teardown: interface first, so nothing is still being fed when the stack
+     * underneath it goes away. */
+    s_udp.stop();
+    /* microReticulum has no Reticulum::stop() -- only start() and loop() -- so
+     * the instance is left constructed and the interface is what goes down.
+     * A restart after a stop reuses it rather than re-running start(), which is
+     * why `rns up` after `rns down` is deliberately not offered as a recovery
+     * path for a failed start. */
+    s_state = RETI_OFF;
+    s_task = NULL;
+    ESP_LOGI(TAG, "stopped");
+    vTaskDelete(NULL);
+}
+
+/* ---------------------------------------------------------------- C API */
+
+bool reti_start(void)
+{
+    if (s_task)
+        return true;
+    s_stop_req = false;
+    s_fail[0] = '\0';
+
+    /* INTERNAL stack: see the header comment. Reticulum writes flash. */
+    if (xTaskCreate(reti_task, "rns", RETI_TASK_STACK, NULL, 4, &s_task) != pdPASS)
+    {
+        s_task = NULL;
+        set_fail("no memory for the node task");
+        return false;
+    }
+    return true;
+}
+
+void reti_stop(void)
+{
+    if (!s_task)
+        return;
+    s_stop_req = true;
+    /* The task clears s_task itself on the way out; nothing here waits, because
+     * the caller may be the shell on the same core. */
+}
+
+bool reti_up(void) { return s_state == RETI_ONLINE; }
+
+const char *reti_state(void)
+{
+    switch (s_state)
+    {
+    case RETI_WAIT_NET: return "waiting for network";
+    case RETI_STARTING: return "starting";
+    case RETI_ONLINE:   return "online";
+    case RETI_FAILED:   return s_fail[0] ? s_fail : "failed";
+    default:            return "off";
+    }
+}
+
+const char *reti_hash_hex(void) { return s_hash_hex; }
+
+bool reti_announce(void)
+{
+    if (s_state != RETI_ONLINE)
+        return false;
+    s_announce_req = true;
+    return true;
+}
+
+int reti_peer_count(void) { return s_peer_count; }
+unsigned reti_announces_accepted(void) { return s_announces; }
+
+unsigned reti_stack_free(void)
+{
+    if (!s_task)
+        return 0;
+    return (unsigned)uxTaskGetStackHighWaterMark(s_task) * sizeof(StackType_t);
+}
+
+/* ------------------------------------------------------------- the command */
+
+static int cmd_rns(tdsh_session_t *session, int argc, char **argv)
+{
+    (void)session;
+
+    if (argc >= 2)
+    {
+        if (strcmp(argv[1], "announce") == 0 || strcmp(argv[1], "ann") == 0)
+        {
+            if (!reti_announce())
+            {
+                printf("rns: not online (%s)\n", reti_state());
+                return 1;
+            }
+            printf("rns: announced\n");
+            return 0;
+        }
+        if (strcmp(argv[1], "up") == 0 || strcmp(argv[1], "start") == 0)
+        {
+            if (!reti_start())
+            {
+                printf("rns: could not start: %s\n", reti_state());
+                return 1;
+            }
+            printf("rns: starting\n");
+            return 0;
+        }
+        if (strcmp(argv[1], "down") == 0 || strcmp(argv[1], "stop") == 0)
+        {
+            reti_stop();
+            printf("rns: stopping\n");
+            return 0;
+        }
+        printf("usage: rns [announce|up|down]\n");
+        return 2;
+    }
+
+    printf("state  %s\n", reti_state());
+    printf("dest   %s\n", s_hash_hex[0] ? s_hash_hex : "(none)");
+    printf("peers  %d\n", s_peer_count);
+    printf("ann    %u accepted\n", s_announces);
+    printf("stack  %u bytes free (of %u)\n", reti_stack_free(), (unsigned)RETI_TASK_STACK);
+    printf("heap   internal %u, psram %u\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    return 0;
+}
+
+static const tdsh_command_t s_rns_cmd = {
+    "rns",
+    "rns [announce|up|down]",
+    "Reticulum node over WiFi: status, announce, start, stop",
+    cmd_rns,
+    TDSH_CMD_INTERACTIVE,
+};
+
+bool reti_register_command(void)
+{
+    return tdsh_register_command(&s_rns_cmd) == 0;
+}

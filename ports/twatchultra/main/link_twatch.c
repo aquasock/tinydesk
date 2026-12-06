@@ -51,6 +51,7 @@
 #include "gps.h"
 #include "nfc.h"
 #include "loraprobe.h"
+#include "reti.h"
 #include "sound.h"
 #include "maps.h"
 #include "nes.h"
@@ -596,6 +597,11 @@ bool link_init(void)
     if (!loraprobe_register_command())
         ESP_LOGW(TAG, "loraprobe command did not register");
 
+    /* Reticulum over WiFi. Registered here and started below, so the command
+     * exists whether or not the node comes up. */
+    if (!reti_register_command())
+        ESP_LOGW(TAG, "rns command did not register");
+
     if (!gps_register_command())
         ESP_LOGW(TAG, "gps command did not register");
 
@@ -738,6 +744,27 @@ bool link_init(void)
              "ESP32-S3 T-Watch Ultra (%dx%d cells%s)",
              display_cols(), display_rows(), s_touch ? ", touch" : "");
     ESP_LOGI(TAG, "%s", s_platform);
+
+    /* Reticulum over WiFi is OPT-IN, and the default is off.
+     *
+     * It was started unconditionally for one build and the watch would not stay
+     * reachable: telnet answered intermittently and the shell never came up, so
+     * the node was taking the board down with it. Until that is understood, a
+     * node that runs on request cannot stop the watch being a watch.
+     *
+     * `board set rns.autostart 1` and a reboot turns it back on. The `rns`
+     * command is registered either way, so the node can be started and stopped
+     * from a Terminal without touching the boot path. */
+    if (tdsh_board_bool("rns.autostart", false))
+    {
+        if (!reti_start())
+            ESP_LOGW(TAG, "rns node did not start");
+    }
+    else
+    {
+        ESP_LOGI(TAG, "rns node not started (rns.autostart is off)");
+    }
+
     return true;
 }
 

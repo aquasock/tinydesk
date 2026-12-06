@@ -52,7 +52,8 @@ set(TD_SRCS_COMMON
     "rtc.c" "haptic.c" "sound.c" "wav.c" "font8x16.c" "sdpaths.c"
     "gamepad.c" "statusbar.c" "usbdiag.c" "bleuart.c" "uac2.c" "usbhost.c"
     "modload.c" "modhost.c" "music_player.c" "music_ui.c" "music_duration.c"
-    "memdiag.c" "imu.c" "imu_posture.c" "klio.c" "klio_store.c" "loraprobe.c")
+    "memdiag.c" "imu.c" "imu_posture.c" "klio.c" "klio_store.c" "loraprobe.c"
+    "reti.cpp")
 
 #
 # THE EMULATOR PERSONALITY'S SOURCES. Four apps and the cartridge picker, plus
@@ -80,11 +81,18 @@ idf_component_register(
     EMBED_TXTFILES "${TD_BOARD_BUILTIN_CONF}"
     INCLUDE_DIRS "." "${TD_ESP_APP_DIR}"
     LDFRAGMENTS "extram.lf"
-    REQUIRES ${TD_ESP_APP_REQUIRES} st25r3916 ${TD_REQUIRES_PERSONALITY} bhy2 esp_driver_spi esp_driver_i2c esp_driver_gpio esp_timer
+    REQUIRES ${TD_ESP_APP_REQUIRES} st25r3916 ${TD_REQUIRES_PERSONALITY} bhy2 rns esp_driver_spi esp_driver_i2c esp_driver_gpio esp_timer
     PRIV_REQUIRES usb bt esp_ringbuf
              esp_driver_i2s esp_driver_uart esp_driver_usb_serial_jtag
 )
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)
+
+# reti.cpp is the only file in this component that talks to microReticulum, and
+# that library uses try/catch. ESP-IDF compiles C++ with exceptions off by
+# default, so this one file opts in -- and only this one, because turning them on
+# port-wide would change the unwinding tables for every other C++ unit here
+# (music_player, uac2's C++ neighbours, slotb).
+set_source_files_properties("reti.cpp" PROPERTIES COMPILE_OPTIONS "-fexceptions")
 
 if(TD_IS_SLOTB)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TD_PERSONALITY_SLOTB=1)
