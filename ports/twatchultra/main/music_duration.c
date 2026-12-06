@@ -244,7 +244,101 @@ static uint32_t mp3_rate(unsigned version, unsigned srate_ix)
     return 0;
 }
 
-static uint32_t mp3_duration(const uint8_t *b, size_t n, long file_size)
+/*
+ * IS THIS A PLAUSIBLE MPEG LAYER III FRAME HEADER?
+ *
+ * The test is the same one mp3_duration() applies, factored out so a scan for the
+ * first frame can reuse it rather than keeping a second opinion about what a
+ * frame looks like.
+ */
+static bool mp3_frame_at(const uint8_t *b, size_t n)
+{
+    if (n < 4)
+        return false;
+    if (b[0] != 0xFF || (b[1] & 0xE0) != 0xE0)
+        return false;
+
+    const unsigned version = (b[1] >> 3) & 3;
+    const unsigned layer = (b[1] >> 1) & 3;
+    const unsigned br_ix = (b[2] >> 4) & 0xF;
+    const unsigned sr_ix = (b[2] >> 2) & 3;
+
+    return version != 1 && layer == 1 && br_ix != 0 && br_ix != 15 && sr_ix != 3;
+}
+
+/*
+ * FIND THE FIRST REAL FRAME, rather than trusting the ID3 header to say where it is.
+ *
+ * THIS IS THE BUG THAT HID THE PROGRESS BAR ON A LONG TRACK. `01. American Idiot`
+ * begins with an ID3v2 tag whose SIZE FIELD IS ZERO -- the tag is there, the size
+ * is not -- so the parser skipped ten bytes, landed in the middle of the tag's
+ * cover art, searched 4 KB of it for a frame sync, found none, and answered 0.
+ * Zero means "the file did not say", so the window hid the bar and all three
+ * clocks. A torrent rip does this; ordinary encoders write a real size.
+ *
+ * So the MP3 path now scans for a genuine frame header instead: the sync word,
+ * a Layer III layer field, a real bitrate index and a real sample-rate index. A
+ * zero-size tag, a padded tag, a tag written by a tool that lied about its length
+ * and a file with no tag at all are then all the same case, which is why this
+ * replaces the size arithmetic rather than patching around it.
+ *
+ * THE SCAN IS BOUNDED because it runs once per track, before playback, and a file
+ * with no frame at all should not cost a full pass. The bound is counted FROM
+ * WHERE THE SEARCH STARTS, and the start is the declared tag length when that
+ * length is plausible -- so a 1 MB cover-art tag with a correct size field costs
+ * no scanning at all, and only a tag that lies sends the search back to zero.
+ * Chunks overlap by three bytes so a header split across a read boundary is still
+ * found.
+ *
+ * Returns the file offset of the frame, or -1.
+ */
+#define MP3_SCAN_MAX (512L * 1024L)
+
+static long mp3_first_frame(FILE *f, uint8_t *buf, size_t len, long file_size, long start)
+{
+    if (len < 8 || file_size <= 0 || start < 0 || start >= file_size)
+        return -1;
+
+    long limit = start + MP3_SCAN_MAX;
+    if (limit > file_size)
+        limit = file_size;
+
+    for (long off = start; off < limit; off += (long)len - 3)
+    {
+        if (fseek(f, off, SEEK_SET) != 0)
+            return -1;
+
+        const size_t got = fread(buf, 1, len, f);
+
+        if (got < 8)
+            return -1;
+
+        for (size_t i = 0; i + 4 <= got; i++)
+        {
+            if (mp3_frame_at(buf + i, got - i))
+            {
+                /* Re-read from the frame so the caller's buffer starts exactly
+                 * there; simpler than shifting what is already in hand, and it
+                 * costs one read. */
+                if (fseek(f, off + (long)i, SEEK_SET) != 0)
+                    return -1;
+                return off + (long)i;
+            }
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * `audio_bytes` IS THE AUDIO ALONE, not the file size, and that distinction is a
+ * bug this parameter exists to fix. The estimate divides a byte count by the
+ * frame's bitrate, so any byte that is not audio inflates the answer by exactly
+ * its share: a 1 MB cover-art ID3 tag on a 30-second file made this report 95
+ * seconds, because the tag was being counted as if it were music. The caller
+ * subtracts the tag it skipped and passes the result here.
+ */
+static uint32_t mp3_duration(const uint8_t *b, size_t n, long audio_bytes)
 {
     /* A frame header plus the largest side-info block plus the tag itself. */
     for (size_t i = 0; i + 4 <= n && i < 4096; i++)
@@ -288,8 +382,8 @@ static uint32_t mp3_duration(const uint8_t *b, size_t n, long file_size)
         /* No tag: the bitrate is all there is. Exact for a constant-bitrate
          * file, an estimate for a variable one -- and the caller cannot tell
          * which, so this is the honest answer the format allows. */
-        if (file_size > 0)
-            return (uint32_t)(((uint64_t)file_size * 8u) / ((uint64_t)kbps * 1000u));
+        if (audio_bytes > 0)
+            return (uint32_t)(((uint64_t)audio_bytes * 8u) / ((uint64_t)kbps * 1000u));
 
         return 0;
     }
@@ -332,24 +426,51 @@ uint32_t music_duration_seconds(FILE *f, uint8_t *scratch, size_t scratch_len)
     if (memcmp(scratch, "OggS", 4) == 0)
         return ogg_duration(f, scratch, got, scratch, scratch_len, file_size);
 
-    /* ID3v2: 10-byte header, size is four syncsafe bytes. */
-    if (got >= 10 && memcmp(scratch, "ID3", 3) == 0)
+    /*
+     * THE MP3 PATH DOES NOT TRUST THE ID3 HEADER TO SAY WHERE THE AUDIO STARTS.
+     *
+     * It used to skip the declared tag length and search for a frame sync after
+     * it. That is right for a correctly written tag and silently wrong for a file
+     * whose size field is zero -- which is what `01. American Idiot` on this card
+     * has: the skip was ten bytes, the scan ran through cover art and found no
+     * sync, and the answer was 0, so the window hid the progress bar and its three
+     * clocks. A torrent rip does this; ordinary encoders write a real size.
+     *
+     * So the first real frame is FOUND rather than computed to, and the tag's
+     * declared length stops mattering entirely. That covers a zero-size tag, an
+     * over-large one, a tag written by a tool that lied, and no tag at all with
+     * one code path instead of four cases.
+     */
     {
-        const size_t skip = 10 + ((size_t)(scratch[6] & 0x7F) << 21) +
-                            ((size_t)(scratch[7] & 0x7F) << 14) +
-                            ((size_t)(scratch[8] & 0x7F) << 7) + (size_t)(scratch[9] & 0x7F);
+        /* WHERE TO START LOOKING. The declared tag length is used only when it
+         * is plausible -- strictly inside the file -- because that is the case it
+         * is there for, and honouring it turns a 1 MB cover-art tag from a scan
+         * into a seek. A size of zero, or one that claims more than the file, is
+         * treated as no information and the search starts at the top. */
+        long start = 0;
 
-        if (skip >= (size_t)file_size)
-            return 0;
+        if (got >= 10 && memcmp(scratch, "ID3", 3) == 0)
+        {
+            const long skip = 10 + (long)(((size_t)(scratch[6] & 0x7F) << 21) +
+                                          ((size_t)(scratch[7] & 0x7F) << 14) +
+                                          ((size_t)(scratch[8] & 0x7F) << 7) +
+                                          (size_t)(scratch[9] & 0x7F));
 
-        if (fseek(f, (long)skip, SEEK_SET) != 0)
-            return 0;
+            if (skip > 10 && skip < file_size)
+                start = skip;
+        }
 
-        got = fread(scratch, 1, head_len, f);
+        const long frame = mp3_first_frame(f, scratch, head_len, file_size, start);
 
-        if (got < 4)
-            return 0;
+        if (frame >= 0)
+        {
+            const size_t got_frames = fread(scratch, 1, head_len, f);
+            const long audio = file_size - frame;
+
+            if (got_frames >= 4 && audio > 0)
+                return mp3_duration(scratch, got_frames, audio);
+        }
     }
 
-    return mp3_duration(scratch, got, file_size);
+    return 0;
 }

@@ -203,6 +203,86 @@ static void test_mp3(void)
     n = mk_mp3_frame_tag(s_buf, 0, 5000);
     CHECK_EQ(duration_of(s_buf, n), 130);
 
+
+    /*
+     * AN ID3v2 TAG IS NOT AUDIO, and the CBR estimate divides a byte count by
+     * the bitrate -- so the tag's bytes have to be subtracted or the answer is
+     * inflated by their share. A 1 MB cover on a 30-second track reported 95
+     * seconds before this was fixed.
+     */
+    {
+        uint8_t *big = (uint8_t *)calloc(2000000, 1);
+        CHECK(big != NULL);
+        if (big)
+        {
+            /* ID3v2 header claiming a 1,000,000-byte tag, then a valid frame. */
+            memcpy(big, "ID3", 3);
+            big[3] = 3;
+            size_t tsz = 1000000;
+            big[6] = (uint8_t)((tsz >> 21) & 0x7F);
+            big[7] = (uint8_t)((tsz >> 14) & 0x7F);
+            big[8] = (uint8_t)((tsz >> 7) & 0x7F);
+            big[9] = (uint8_t)(tsz & 0x7F);
+
+            /* The size field excludes the 10-byte header, so the audio starts
+             * at 10 + tsz -- getting this wrong was a bug in this test, not in
+             * the parser. */
+            size_t at = 10 + tsz;
+            big[at] = 0xFF; big[at+1] = 0xFB; big[at+2] = 0x90; big[at+3] = 0x00;
+
+            /* 160,000 bytes of audio after the tag at 128 kbps = 10 s. */
+            const size_t total = at + 160000;
+            CHECK_EQ(duration_of(big, total) >= 9 && duration_of(big, total) <= 11, 1);
+
+            /*
+             * AND A TAG WHOSE SIZE FIELD CLAIMS MORE THAN THE FILE. That used to
+             * return 0, which hid the whole progress bar and its clocks; the
+             * parser must still estimate from what it can see.
+             */
+            memset(big, 0, 64);
+            memcpy(big, "ID3", 3);
+            big[3] = 3;
+            big[6] = big[7] = big[8] = big[9] = 0x7F;   /* ~256 MB */
+            big[40] = 0xFF; big[41] = 0xFB; big[42] = 0x90; big[43] = 0x00;
+            CHECK(duration_of(big, 160040) > 0);        /* not silently zero */
+            free(big);
+        }
+    }
+
+
+    /*
+     * A ZERO-SIZE ID3 TAG WITH COVER ART BEHIND IT -- the real failure.
+     *
+     * This is what `01. American Idiot` on the watch's card has: "ID3" present,
+     * the 32-bit size field zero, and then tens of kilobytes of tag payload
+     * before any audio. The parser used to skip ten bytes, scan 4 KB of art for
+     * a frame sync, find none and answer 0 -- which hid the whole progress bar.
+     * The frame is now FOUND anywhere in the first 512 KB.
+     */
+    {
+        const size_t art = 50000;
+        uint8_t *big = (uint8_t *)calloc(art + 200000, 1);
+        CHECK(big != NULL);
+        if (big)
+        {
+            memcpy(big, "ID3", 3);
+            big[3] = 3;
+            /* size bytes 6..9 stay zero -- the defect being reproduced */
+            memset(big + 10, 0x5A, art - 10);      /* "cover art" */
+
+            size_t at = art;
+            big[at] = 0xFF; big[at+1] = 0xFB; big[at+2] = 0x90; big[at+3] = 0x00;
+
+            const size_t total = at + 160000;      /* 10 s at 128 kbps */
+            const uint32_t d = duration_of(big, total);
+
+            if (!(d >= 9 && d <= 11))
+                printf("  zero-size tag: got %u, expected ~10\n", d);
+            CHECK(d >= 9 && d <= 11);
+            free(big);
+        }
+    }
+
     /*
      * WITHOUT A TAG the answer is the file size over the bitrate, which is
      * exact for CBR. 160,000 bytes at 128 kbps is exactly 10 s -- allocated
