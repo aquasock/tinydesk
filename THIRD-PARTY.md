@@ -46,6 +46,23 @@ stay updatable from upstream.
   `Unpacker::indices` made public. microLXMF uses both, and 0.4.2 keeps them
   private. Upstream's CI only builds that path for native targets, so the
   Arduino/ESP32 path fails against a stock copy.
+- **TinyDesk Shell (`third_party/tdsh`) — SSH/SFTP compiled out, this port
+  only.** The T-Watch Ultra retired its SSH server on 2026-12-07 (core-log
+  entry 40): wolfSSH's server task needs one contiguous 18,432-byte internal
+  block and the Reticulum node, which is always on because it also carries
+  LXMF, leaves the largest block at 11,264, so the two cannot coexist on this
+  board. Files **added**: `ports/esp_idf/components/tdsh/src/tdsh_ssh_absent.c`,
+  which supplies the four SSH symbols other files reference (`terminal_columns`,
+  `break_requested`, `is_running`, `set_running`) with "not available" answers.
+  Files **modified**: the component's `CMakeLists.txt` (`src/tdsh_ssh.c`
+  replaced by the stub, `wolfssh_local` dropped from `REQUIRES`, the
+  `WOLFSSH_SFTP` define removed) and `src/tdsh_commands_espidf.c` plus
+  `src/tdsh_espidf_internal.h` (the `ssh` command row and its declaration
+  removed). `src/tdsh_ssh.c` itself is untouched and still in the tree. This
+  is a port decision, not an upstream one: a board that wants SSH keeps the
+  original source in the component list. Saves 159,760 bytes of image, and
+  wolfSSH and wolfSSL contribute no linked objects.
+
 - **microReticulum** — no source change for the UDP interface. The UDP
   interface is compiled with `ARDUINO` undefined so it takes its POSIX socket
   path, and the Arduino identifiers it still needs are supplied by

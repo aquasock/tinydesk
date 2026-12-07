@@ -1,0 +1,115 @@
+diff --git a/ports/esp_idf/components/tdsh/CMakeLists.txt b/ports/esp_idf/components/tdsh/CMakeLists.txt
+index 79803ab..143e36c 100644
+--- a/ports/esp_idf/components/tdsh/CMakeLists.txt
++++ b/ports/esp_idf/components/tdsh/CMakeLists.txt
+@@ -28,7 +28,7 @@ idf_component_register(
+         "src/tdsh_editor.c"
+         "src/tdsh_nano.c"
+         "src/tdsh_hwtest.c"
+-        "src/tdsh_ssh.c"
++        "src/tdsh_ssh_absent.c"   # SSH retired on the T-Watch Ultra; see the file
+         "src/tdsh_md5_rom.c"
+     INCLUDE_DIRS
+         "${TDSH_SDK_ROOT}/include"
+@@ -59,10 +59,9 @@ idf_component_register(
+         joltwallet__littlefs
+         espressif__w6100
+         sahlberg__libsmb2
+-        wolfssh_local
+ )
+ 
+-target_compile_definitions(${COMPONENT_LIB} PRIVATE WOLFSSH_SFTP)
++# WOLFSSH_SFTP is not defined: this port compiles the SSH server out.
+ # Classic ESP32: libsmb2 comes after this component on the link line, so pull
+ # in the MD5 shim (src/tdsh_md5_rom.c) explicitly.
+ if(IDF_TARGET STREQUAL "esp32")
+diff --git a/ports/esp_idf/components/tdsh/src/tdsh_commands_espidf.c b/ports/esp_idf/components/tdsh/src/tdsh_commands_espidf.c
+index 1cf887e..85d7f01 100644
+--- a/ports/esp_idf/components/tdsh/src/tdsh_commands_espidf.c
++++ b/ports/esp_idf/components/tdsh/src/tdsh_commands_espidf.c
+@@ -294,7 +294,6 @@ static const tdsh_command_t s_remote_server_commands[] = {
+     /* not root-only any more. The commands themselves allow
+      * root anywhere and any user on the local console (Terminal / desktop). */
+     {"ftp", "ftp <start|stop|restart|status> [port]", "Control FTP server", tdsh_cmd_ftp, TDSH_CMD_RIGHT(TDSH_RIGHT_NETWORK)},
+-    {"ssh", "ssh <start|stop|restart|status> [port] | ssh hostkey [new]", "Control SSH/SFTP server", tdsh_cmd_ssh, TDSH_CMD_RIGHT(TDSH_RIGHT_NETWORK)},
+ };
+ 
+ static const tdsh_command_t s_editor_commands[] = {
+diff --git a/ports/esp_idf/components/tdsh/src/tdsh_espidf_internal.h b/ports/esp_idf/components/tdsh/src/tdsh_espidf_internal.h
+index 5238d0a..bba2434 100644
+--- a/ports/esp_idf/components/tdsh/src/tdsh_espidf_internal.h
++++ b/ports/esp_idf/components/tdsh/src/tdsh_espidf_internal.h
+@@ -68,7 +68,6 @@ int tdsh_cmd_date(tdsh_session_t *session, int argc, char **argv);
+ int tdsh_cmd_cal(tdsh_session_t *session, int argc, char **argv);
+ int tdsh_cmd_ping(tdsh_session_t *session, int argc, char **argv);
+ int tdsh_cmd_ftp(tdsh_session_t *session, int argc, char **argv);
+-int tdsh_cmd_ssh(tdsh_session_t *session, int argc, char **argv);
+ int tdsh_cmd_write(tdsh_session_t *session, int argc, char **argv);
+ int tdsh_cmd_nano(tdsh_session_t *session, int argc, char **argv);
+ int tdsh_cmd_hwtest(tdsh_session_t *session, int argc, char **argv);
+diff --git a/ports/esp_idf/components/tdsh/src/tdsh_ssh_absent.c b/ports/esp_idf/components/tdsh/src/tdsh_ssh_absent.c
+new file mode 100644
+index 0000000..df08f34
+--- /dev/null
++++ b/ports/esp_idf/components/tdsh/src/tdsh_ssh_absent.c
+@@ -0,0 +1,60 @@
++/*
++ * tdsh_ssh_absent.c - the SSH/SFTP server, compiled out.
++ *
++ * WHY THIS FILE EXISTS. The T-Watch Ultra port retired its SSH server on
++ * 2026-12-07 (core-log entry 40) in favour of the Reticulum shell, after
++ * measurement showed the two cannot coexist on this board's internal RAM:
++ * wolfSSH's server task needs one contiguous 18,432-byte block, and the
++ * Reticulum node -- which is always on, because it also carries LXMF -- leaves
++ * the largest block at 11,264. Keeping both was not a tuning question.
++ *
++ * WHAT IT REPLACES. src/tdsh_ssh.c, which pulls in wolfSSH and wolfSSL
++ * (123,251 bytes of linked code between them on this build). Dropping that
++ * source from the component also drops the `ssh` shell command, which lived in
++ * the same file.
++ *
++ * WHY A STUB RATHER THAN DELETING THE CALL SITES. Four symbols are referenced
++ * from outside the SSH module -- the console's terminal-width and break-signal
++ * hooks, and the port's network/Settings plumbing -- and every one of them
++ * already tolerates "not available": a zero column count means unknown, false
++ * means no break, and a non-zero return from set_running is reported to the
++ * user as a refusal. Stubbing keeps the vendored callers untouched and keeps
++ * this port's diff to the vendor tree to one file.
++ *
++ * PORTING THIS ELSEWHERE. This file belongs to the T-Watch Ultra port's
++ * decision, not to the shell: another board that wants SSH keeps tdsh_ssh.c in
++ * the component's source list. See THIRD-PARTY.md for the vendor-tree note.
++ */
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "tdsh_espidf.h"
++
++/* No SSH session exists, so there is no terminal to ask. */
++int tdsh_ssh_terminal_columns(void)
++{
++    return 0;
++}
++
++/* Nothing can send a break over a connection that does not exist. */
++bool tdsh_ssh_break_requested(void)
++{
++    return false;
++}
++
++/* Reported to the Network app's server list. */
++bool tdsh_ssh_is_running(uint16_t *port, int *clients)
++{
++    if (port)
++        *port = 0;
++    if (clients)
++        *clients = 0;
++    return false;
++}
++
++/* Non-zero means refused; every caller already handles that. */
++int tdsh_ssh_set_running(bool on)
++{
++    (void)on;
++    return -1;
++}
