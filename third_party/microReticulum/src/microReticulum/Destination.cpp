@@ -40,12 +40,24 @@ Destination::Destination(const Identity& identity, const directions direction, c
 	_object->_type = type;
 	_object->_direction = direction;
 
-	std::string fullaspects(aspects);
+	/*
+	 * NO ASPECTS HAS TO STAY ABSENT, NOT BECOME EMPTY. expand_name(), hash()
+	 * and name_hash() all treat a null `aspects` as "no aspects" and append
+	 * nothing, but a NON-NULL empty string makes them append a bare ".", so
+	 * `rnsh` would be hashed as `rnsh.` and never match the address a
+	 * reference peer derives. Constructing the std::string from a null would
+	 * fault, hence the guard, and `aspects_arg` keeps the null through to the
+	 * three calls that care while `fullaspects` still works for the
+	 * identity-suffix branch below.
+	 */
+	std::string fullaspects(aspects != nullptr ? aspects : "");
+	const char* aspects_arg = aspects;
 	if (!identity && direction == IN && _object->_type != PLAIN) {
 		TRACE("Destination::Destination: identity not provided, creating new one");
 		_object->_identity = Identity();
 		// CBA TODO determine why identity.hexhash is added both here and by expand_name called below
 		fullaspects += "." + _object->_identity.hexhash();
+		aspects_arg = fullaspects.c_str();
 	}
 	//TRACEF("Destination::Destination: full aspects: %s", fullaspects.c_str());
 
@@ -53,12 +65,12 @@ Destination::Destination(const Identity& identity, const directions direction, c
 		throw std::invalid_argument("Selected destination type PLAIN cannot hold an identity");
 	}
 
-	_object->_name = expand_name(_object->_identity, app_name, fullaspects.c_str());
+	_object->_name = expand_name(_object->_identity, app_name, aspects_arg);
 	//TRACEF("Destination::Destination: name: %s", _object->_name.c_str());
 
 	// Generate the destination address hash
 	//TRACE("Destination::Destination: creating hash...");
-	_object->_hash = hash(_object->_identity, app_name, fullaspects.c_str());
+	_object->_hash = hash(_object->_identity, app_name, aspects_arg);
 	_object->_hexhash = _object->_hash.toHex();
 	TRACEF("Destination::Destination: hash: %s", _object->_hash.toHex().c_str());
 	//TRACE("Destination::Destination: creating name hash...");

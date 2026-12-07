@@ -73,6 +73,14 @@ stay updatable from upstream.
   - `Destination` defaults to `PROVE_NONE`; the watch's destination now sets
     `PROVE_ALL` so ordinary link data is proved too. Incoming `CHANNEL` packets
     are proved directly by `Link::receive`, which is what the reference does.
+- **microReticulum — empty aspects held absent.** `Destination`'s five-argument
+  constructor built its aspects string unconditionally, so a caller passing an
+  empty string produced the name `rnsh.` rather than `rnsh`, and the destination
+  hash therefore never matched the address a reference peer derives. The
+  constructor now keeps a null `aspects` null through the three calls that
+  already handle it (`expand_name`, `hash`, `name_hash`) and only builds a
+  string for the identity-suffix branch. Required by the rnsh shell, whose app
+  name has no aspects.
 - **gnuboy, nofrendo, micro-flac** — vendored unmodified.
 
 ## The Reticulum protocol

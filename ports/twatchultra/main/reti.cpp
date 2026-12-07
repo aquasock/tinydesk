@@ -89,6 +89,8 @@ extern "C" {
 
 #include "UDPInterface.h"
 
+#include "rnshd.h"
+
 static const char *TAG = "reti";
 
 /* Reticulum's mount point on this port. TDSH_MOUNT_POINT is "/fs" (tdsh.h), the
@@ -758,6 +760,15 @@ static void reti_task(void *arg)
     s_dest.set_link_established_callback(reti_on_link_established);
 
     /*
+     * THE REMOTE SHELL'S OWN ADDRESS. rnsh dials a destination derived from the
+     * app name `rnsh`, which is a different address on this same identity, so
+     * the shell gets a second destination rather than the node's being renamed
+     * out from under peers that already know it.
+     */
+    rnshd_init(s_identity);
+    reti_note("rnsh destination %s", rnshd_hash_hex());
+
+    /*
      * THE MAILBOX. Reticulum gives the watch an ADDRESS -- something to be
      * found at. LXMF is what gives it something to receive: a delivery
      * destination with a message store behind it, and a cryptographic delivery
@@ -876,9 +887,10 @@ static void reti_task(void *arg)
         return;
     }
 
-    /* Announce once so the network learns the path immediately -- both the bare
-     * destination and, once it exists, the LXMF delivery address. */
+    /* Announce once so the network learns the path immediately -- the bare
+     * destination, the rnsh shell, and, once it exists, the LXMF delivery. */
     s_dest.announce();
+    rnshd_announce();
     if (s_lxmf)
     {
         try
@@ -930,6 +942,7 @@ static void reti_task(void *arg)
         {
             s_announce_req = false;
             s_dest.announce();
+            rnshd_announce();
             if (s_lxmf_up)
                 s_lxmf->announce();
             ticks = 0;
@@ -941,8 +954,14 @@ static void reti_task(void *arg)
                               (esp_random() % (RETI_ANNOUNCE_MAX_S - RETI_ANNOUNCE_MIN_S));
             ticks = 0;
             s_dest.announce();
+            rnshd_announce();
             ESP_LOGI(TAG, "re-announced (next in %us)", (unsigned)next_announce_s);
         }
+
+        /* Deferred out of the Channel receive path: a command is run here, on
+         * the node task's own tick, so sending replies never happens inside
+         * Channel's receive. */
+        rnshd_poll();
 
         vTaskDelay(pdMS_TO_TICKS(RETI_TICK_MS));
         ticks++;

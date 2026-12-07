@@ -1,0 +1,476 @@
+/*
+ * rnshd.cpp - see rnshd.h.
+ *
+ * The message types below are rnsh's, taken from its protocol module as a
+ * specification: MSGTYPE = (0xAC << 8) | n, with umsgpack payloads except for
+ * stream data, which uses a 16-bit header.
+ */
+
+#include "rnshd.h"
+
+/* Before any microReticulum header: those pull in Arduino's DebugLog, whose
+ * header emits a #warning when no level is chosen, and this project builds with
+ * -Werror=cpp. Picking a level explicitly is the supported way to stay quiet. */
+#define DEBUGLOG_DEFAULT_LOG_LEVEL_ERROR
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <microReticulum.h>
+#include <microReticulum/Transport.h>
+#include <microReticulum/Utilities/OS.h>
+#include <microReticulum/Identity.h>
+#include <microReticulum/Destination.h>
+#include <microReticulum/Link.h>
+#include <microReticulum/Channel.h>
+
+#include <MsgPack.h>
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "tdsh.h"
+
+extern "C" {
+#include "tdsh_espidf.h"
+}
+
+static const char *TAG = "rnshd";
+
+/*
+ * Diagnostics go to the same file reti_note appends to, because ESP_LOGI only
+ * reaches the USB console and this board is normally driven over telnet where
+ * only /rns.log can be read. varargs with no format attribute: the arguments
+ * are few and internal.
+ */
+static void rnshd_note(const char *fmt, ...) {
+	char line[160];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	/* Same path reti_note uses; the node task sees the filesystem under /fs.
+	 * The bare "/rns.log" is the shell-visible spelling and is kept as a
+	 * fallback in case the mount point ever changes. */
+	FILE *f = fopen("/fs/rns.log", "a");
+	if (!f) f = fopen("/rns.log", "a");
+	if (!f) return;
+	fprintf(f, "%s\n", line);
+	fclose(f);
+}
+
+/* rnsh's app name, with no aspects. Changing either changes the address. */
+#define RNSHD_APP_NAME "rnsh"
+
+/* rnsh protocol: (0xAC << 8) | n. The magic keeps rnsh's types well clear of
+ * the Channel probe's 0x0001 and of the 0xf000+ system range. */
+#define RNSHD_MSGTYPE(n) ((uint16_t)((0xAC << 8) | (n)))
+#define RNSHD_NOOP        RNSHD_MSGTYPE(0)
+#define RNSHD_WINDOW_SIZE RNSHD_MSGTYPE(2)
+#define RNSHD_EXECUTE     RNSHD_MSGTYPE(3)
+#define RNSHD_STREAM_DATA RNSHD_MSGTYPE(4)
+#define RNSHD_VERSION     RNSHD_MSGTYPE(5)
+#define RNSHD_ERROR       RNSHD_MSGTYPE(6)
+#define RNSHD_EXITED      RNSHD_MSGTYPE(7)
+
+#define RNSHD_PROTOCOL_VERSION 1
+#define RNSHD_SW_VERSION "tinydesk-0.9"
+
+/* stream ids, as rnsh defines them */
+#define RNSHD_STDIN  0
+#define RNSHD_STDOUT 1
+#define RNSHD_STDERR 2
+
+/* Output is captured then sent, not streamed. A command that produces more than
+ * this is truncated and says so, rather than silently losing the tail. */
+#define RNSHD_CAPTURE_MAX 8192
+
+static RNS::Destination s_dest({RNS::Type::NONE});
+static RNS::Channel s_channel({RNS::Type::NONE});
+static RNS::Link s_link({RNS::Type::NONE});
+static char s_dest_hex[33];
+
+/* A command a peer asked for, waiting for the node task to run it. */
+static volatile bool s_pending;
+static char s_pending_line[512];
+
+/* --------------------------------------------------------------- messages */
+
+/*
+ * Noop (0xAC00): keepalive with an empty body.
+ */
+class NoopMessage : public RNS::MessageBase {
+public:
+	uint16_t msgtype() const override { return RNSHD_NOOP; }
+	RNS::Bytes pack() const override { return RNS::Bytes(); }
+	bool unpack(const RNS::Bytes &) override { return true; }
+};
+
+/*
+ * VersionInfo (0xAC05): [sw_version(str), protocol_version(int)].
+ */
+class VersionInfoMessage : public RNS::MessageBase {
+public:
+	uint16_t msgtype() const override { return RNSHD_VERSION; }
+
+	RNS::Bytes pack() const override {
+		MsgPack::Packer p;
+		p.packArraySize(2);
+		p.packString(RNSHD_SW_VERSION);
+		p.packInteger((int)RNSHD_PROTOCOL_VERSION);
+		return RNS::Bytes(p.data(), p.size());
+	}
+
+	bool unpack(const RNS::Bytes &raw) override {
+		return true;   /* the peer's version is informational */
+	}
+};
+
+/*
+ * CommandExited (0xAC07): a bare integer, not an array. rnsh packs
+ * umsgpack.packb(return_code).
+ */
+class CommandExitedMessage : public RNS::MessageBase {
+public:
+	explicit CommandExitedMessage(int rc = 0) : _rc(rc) {}
+	uint16_t msgtype() const override { return RNSHD_EXITED; }
+
+	RNS::Bytes pack() const override {
+		MsgPack::Packer p;
+		p.packInteger(_rc);
+		return RNS::Bytes(p.data(), p.size());
+	}
+
+	bool unpack(const RNS::Bytes &raw) override { return true; }
+
+private:
+	int _rc;
+};
+
+/*
+ * StreamData (0xAC04): 16-bit header then raw bytes.
+ *   bits 15..14: eof, compressed; bits 13..0: stream id.
+ */
+class StreamDataMessage : public RNS::MessageBase {
+public:
+	StreamDataMessage(uint16_t stream_id = RNSHD_STDOUT, const RNS::Bytes &data = RNS::Bytes(),
+	                  bool eof = false)
+		: _stream_id(stream_id), _data(data), _eof(eof) {}
+
+	uint16_t msgtype() const override { return RNSHD_STREAM_DATA; }
+
+	RNS::Bytes pack() const override {
+		uint16_t header = (uint16_t)(_stream_id & 0x3FFF);
+		if (_eof) header |= 0x8000;
+		RNS::Bytes out;
+		out << (uint8_t)((header >> 8) & 0xFF);
+		out << (uint8_t)(header & 0xFF);
+		if (_data.size()) out.append(_data);
+		return out;
+	}
+
+	bool unpack(const RNS::Bytes &raw) override {
+		if (raw.size() < 2) return false;
+		uint16_t header = (uint16_t)((raw[0] << 8) | raw[1]);
+		_eof = (header & 0x8000) != 0;
+		_stream_id = header & 0x3FFF;
+		_data = raw.mid(2);
+		return true;
+	}
+
+	uint16_t stream_id() const { return _stream_id; }
+	const RNS::Bytes &data() const { return _data; }
+	bool eof() const { return _eof; }
+
+private:
+	uint16_t _stream_id;
+	RNS::Bytes _data;
+	bool _eof;
+};
+
+/*
+ * ExecuteCommand (0xAC03):
+ *   [cmdline(array of str), pipe_stdin, pipe_stdout, pipe_stderr,
+ *    tcflags, term, rows, cols, hpix, vpix]
+ *
+ * Only cmdline matters here. The argv list is joined with spaces because
+ * TinyDesk Shell takes a line, not a process image -- see rnshd.h.
+ */
+class ExecuteCommandMessage : public RNS::MessageBase {
+public:
+	uint16_t msgtype() const override { return RNSHD_EXECUTE; }
+
+	RNS::Bytes pack() const override { return RNS::Bytes(); }
+
+	bool unpack(const RNS::Bytes &raw) override {
+		_cmdline.clear();
+
+		if (raw.size() < 1) return false;
+
+		MsgPack::Unpacker u;
+		u.feed(raw.data(), raw.size());
+
+		if (!u.isArray()) return false;
+		const size_t n = u.unpackArraySize();
+		if (n < 1) return false;
+
+		if (!u.isArray()) return false;
+		const size_t argc = u.unpackArraySize();
+
+		for (size_t i = 0; i < argc; ++i) {
+			if (!u.isStr()) break;
+			MsgPack::str_t word;
+			u.unpack(word);
+			_cmdline.push_back(std::string(word.data(), word.size()));
+		}
+
+		return !_cmdline.empty();
+	}
+
+	std::string line() const {
+		std::string joined;
+		for (size_t i = 0; i < _cmdline.size(); ++i) {
+			if (i) joined += ' ';
+			joined += _cmdline[i];
+		}
+		return joined;
+	}
+
+private:
+	std::vector<std::string> _cmdline;
+};
+
+/* ------------------------------------------------------- output capture */
+
+static char *s_capture;
+static size_t s_capture_len;
+static bool s_capture_truncated;
+static FILE *s_capture_io;
+
+static int capture_write(void *, const char *buf, int len) {
+	if (len <= 0) return 0;
+	size_t space = RNSHD_CAPTURE_MAX - s_capture_len;
+	size_t n = ((size_t)len < space) ? (size_t)len : space;
+	if (n) {
+		memcpy(s_capture + s_capture_len, buf, n);
+		s_capture_len += n;
+	}
+	if (n < (size_t)len) s_capture_truncated = true;
+	/* Claim everything consumed so the shell does not see a write error. */
+	return len;
+}
+
+static int capture_read(void *, char *, int) {
+	return 0;   /* stdin is empty: EOF */
+}
+
+/* ---------------------------------------------------------- link session */
+
+static void send_stream(RNS::Channel &channel, uint16_t stream_id,
+                        const uint8_t *data, size_t len, bool eof) {
+	uint32_t budget = channel.mdu();
+	if (budget <= 2) return;
+	budget -= 2;   /* StreamData header */
+
+	size_t offset = 0;
+	do {
+		size_t chunk = len - offset;
+		if (chunk > budget) chunk = budget;
+
+		RNS::Bytes part(data ? data + offset : nullptr, chunk);
+		bool last = (offset + chunk) >= len;
+
+		channel.send(std::make_shared<StreamDataMessage>(stream_id, part, last && eof));
+		offset += chunk;
+	} while (offset < len);
+}
+
+/*
+ * Run one command and send its output back.
+ *
+ * stdout and stderr are redirected to the same capture buffer, exactly as the
+ * SSH path does with its funopen handle, so interleaving is preserved and the
+ * peer sees one ordered stream. stderr's end-of-stream is still sent so a client
+ * waiting on stream 2 is not left hanging.
+ */
+static void run_and_reply(const std::string &line) {
+	if (!s_channel || !s_link) {
+		ESP_LOGW(TAG, "no channel or link for command");
+		return;
+	}
+
+	if (!s_capture) {
+		s_capture = (char *)heap_caps_malloc(RNSHD_CAPTURE_MAX,
+		                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+		if (!s_capture) {
+			s_capture = (char *)heap_caps_malloc(RNSHD_CAPTURE_MAX,
+			                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+		}
+		if (!s_capture) {
+			ESP_LOGE(TAG, "cannot allocate capture buffer");
+			return;
+		}
+	}
+	s_capture_len = 0;
+	s_capture_truncated = false;
+
+	tdsh_session_t *session = (tdsh_session_t *)heap_caps_calloc(
+		1, sizeof(*session), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	if (!session) {
+		ESP_LOGE(TAG, "cannot allocate shell session");
+		return;
+	}
+
+	int rc = 1;
+	if (tdsh_session_init(session, "root", true) != 0 ||
+	    tdsh_session_set_user(session, "root") != 0) {
+		ESP_LOGE(TAG, "cannot initialise shell session");
+		heap_caps_free(session);
+		return;
+	}
+
+	s_capture_io = funopen(nullptr, capture_read, capture_write, nullptr, nullptr);
+	if (!s_capture_io) {
+		heap_caps_free(session);
+		return;
+	}
+	setvbuf(s_capture_io, nullptr, _IONBF, 0);
+
+	FILE *old_out = stdout;
+	FILE *old_err = stderr;
+	stdout = s_capture_io;
+	stderr = s_capture_io;
+
+	ESP_LOGI(TAG, "exec: %s", line.c_str());
+	rnshd_note("exec: %.120s", line.c_str());
+	rc = tdsh_execute_line(session, line.c_str());
+	fflush(s_capture_io);
+
+	stdout = old_out;
+	stderr = old_err;
+	fclose(s_capture_io);
+	s_capture_io = nullptr;
+
+	heap_caps_free(session);
+
+	/* Hand the output back, then the exit status. */
+	send_stream(s_channel, RNSHD_STDOUT, (const uint8_t *)s_capture, s_capture_len, true);
+	send_stream(s_channel, RNSHD_STDERR, nullptr, 0, true);
+	s_channel.send(std::make_shared<CommandExitedMessage>(rc));
+
+	ESP_LOGI(TAG, "command done rc=%d out=%u%s", rc, (unsigned)s_capture_len,
+	         s_capture_truncated ? " (truncated)" : "");
+	rnshd_note("command done rc=%d out=%u", rc, (unsigned)s_capture_len);
+}
+
+/* ------------------------------------------------------------ callbacks */
+
+static bool on_message(std::shared_ptr<RNS::MessageBase> message) {
+	if (!message) return false;
+
+	rnshd_note("chan rx msgtype 0x%04x", (unsigned)message->msgtype());
+
+	switch (message->msgtype()) {
+	case RNSHD_EXECUTE: {
+		auto exec = std::static_pointer_cast<ExecuteCommandMessage>(message);
+		if (s_pending) {
+			/* One at a time; a queued request would race the capture buffer. */
+			ESP_LOGW(TAG, "command already pending, dropping request");
+			return false;
+		}
+		const std::string line = exec->line();
+		if (line.empty()) return false;
+		snprintf(s_pending_line, sizeof(s_pending_line), "%s", line.c_str());
+		s_pending = true;
+		break;
+	}
+
+	case RNSHD_VERSION:
+		/* Reply so the peer records our version; harmless if it does not need it. */
+		s_channel.send(std::make_shared<VersionInfoMessage>());
+		break;
+
+	case RNSHD_NOOP:
+	case RNSHD_WINDOW_SIZE:
+	default:
+		/* Nothing to do: Noop is a keepalive and the window is the sender's. */
+		break;
+	}
+
+	return false;
+}
+
+static void on_link_established(RNS::Link &link) {
+	ESP_LOGI(TAG, "rnsh link established");
+	rnshd_note("rnsh link established");
+	s_link = link;
+	s_channel = link.get_channel();
+
+	s_channel.register_message_type(RNSHD_NOOP, []() {
+		return std::static_pointer_cast<RNS::MessageBase>(std::make_shared<NoopMessage>());
+	});
+	s_channel.register_message_type(RNSHD_EXECUTE, []() {
+		return std::static_pointer_cast<RNS::MessageBase>(std::make_shared<ExecuteCommandMessage>());
+	});
+	s_channel.register_message_type(RNSHD_STREAM_DATA, []() {
+		return std::static_pointer_cast<RNS::MessageBase>(std::make_shared<StreamDataMessage>());
+	});
+	s_channel.register_message_type(RNSHD_VERSION, []() {
+		return std::static_pointer_cast<RNS::MessageBase>(std::make_shared<VersionInfoMessage>());
+	});
+
+	s_channel.add_message_handler(on_message);
+
+	/* Offer our version immediately, as a server does. */
+	s_channel.send(std::make_shared<VersionInfoMessage>());
+}
+
+/* --------------------------------------------------------------- public */
+
+void rnshd_init(const RNS::Identity &identity) {
+	/*
+	 * nullptr MEANS "NO ASPECTS", AND THAT IS WHAT rnsh USES. Two traps here,
+	 * both hit on the way in: a four-argument call makes the compiler pick the
+	 * (identity, direction, type, Bytes hash) overload and silently convert the
+	 * app name to Bytes -- the destination then hashes to the ASCII of "rnsh";
+	 * and an empty string is NOT equivalent to no aspects, because
+	 * expand_name() appends a bare "." for it, so the hash becomes `rnsh.` and
+	 * never matches the address a reference peer derives. See the vendor patch
+	 * noted in THIRD-PARTY.md.
+	 */
+	s_dest = RNS::Destination(identity, RNS::Type::Destination::IN,
+	                          RNS::Type::Destination::SINGLE, RNSHD_APP_NAME, nullptr);
+
+	/* Same reasoning as the node's own destination: a Channel's reliability is
+	 * built on packet proofs, so this destination must prove. */
+	s_dest.set_proof_strategy(RNS::Type::Destination::PROVE_ALL);
+	s_dest.set_link_established_callback(on_link_established);
+
+	auto hex = s_dest.hash().toHex();
+	snprintf(s_dest_hex, sizeof(s_dest_hex), "%s", hex.c_str());
+
+	ESP_LOGI(TAG, "rnsh destination %s", s_dest_hex);
+}
+
+void rnshd_announce(void) {
+	if (!s_dest) return;
+	s_dest.announce();
+}
+
+void rnshd_poll(void) {
+	if (!s_pending) return;
+	s_pending = false;
+
+	std::string line = s_pending_line;
+	run_and_reply(line);
+}
+
+const char *rnshd_hash_hex(void) {
+	return s_dest_hex;
+}

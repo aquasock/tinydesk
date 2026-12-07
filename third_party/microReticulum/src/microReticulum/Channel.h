@@ -129,7 +129,15 @@ public:
 class Envelope {
 public:
 	Envelope() {}
-	explicit Envelope(const Bytes& raw) : _raw(raw), _framed(true) {}
+	/*
+	 * Defined in the .cpp because it parses the header, and parsing first is
+	 * load-bearing: Channel's sequence-window check runs before unpack(), so a
+	 * raw envelope that deferred parsing until unpack() presented itself as
+	 * sequence 0 to that check and every message after the first was dropped
+	 * as "behind". Declaring it here and parsing there keeps the order honest
+	 * without letting unpack() depend on the factories just to read 6 bytes.
+	 */
+	explicit Envelope(const Bytes& raw);
 	Envelope(std::shared_ptr<MessageBase> message, uint16_t sequence)
 		: _sequence(sequence), _message(std::move(message)) {}
 
@@ -147,7 +155,9 @@ public:
 	/* Unique within the Channel, so outlet callbacks can name their envelope. */
 	uint32_t _id = 0;
 	Bytes _raw;
+	uint16_t _msgtype = 0;
 	uint16_t _sequence = 0;
+	uint16_t _length = 0;
 	std::shared_ptr<MessageBase> _message;
 	/*
 	 * Held indirectly because Packet.h includes Link.h includes Channel.h: at

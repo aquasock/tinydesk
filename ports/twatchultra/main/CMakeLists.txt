@@ -53,7 +53,7 @@ set(TD_SRCS_COMMON
     "gamepad.c" "statusbar.c" "usbdiag.c" "bleuart.c" "uac2.c" "usbhost.c"
     "modload.c" "modhost.c" "music_player.c" "music_ui.c" "music_duration.c"
     "memdiag.c" "imu.c" "imu_posture.c" "klio.c" "klio_store.c" "loraprobe.c"
-    "reti.cpp")
+    "reti.cpp" "rnshd.cpp")
 
 #
 # THE EMULATOR PERSONALITY'S SOURCES. Four apps and the cartridge picker, plus
@@ -97,7 +97,7 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)
 # own sources do: Reticulum's headers reach Utilities/Memory.h, whose allocator
 # templates call ps_malloc() under RNS_PSRAM_ALLOCATOR. Without the shim this
 # file stops at "no arguments to 'ps_malloc'".
-set_source_files_properties("reti.cpp" PROPERTIES COMPILE_OPTIONS
+set_source_files_properties("reti.cpp" "rnshd.cpp" PROPERTIES COMPILE_OPTIONS
     "-fexceptions;-include;${CMAKE_CURRENT_LIST_DIR}/../components/rns/shim/arduino_shim.h")
 
 if(TD_IS_SLOTB)

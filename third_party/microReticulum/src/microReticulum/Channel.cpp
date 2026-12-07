@@ -32,6 +32,14 @@ static uint16_t read_u16(const Bytes& bytes, size_t offset) {
 // Envelope
 // ============================================================================
 
+Envelope::Envelope(const Bytes& raw) : _raw(raw), _framed(true) {
+	if (raw.size() >= Channel::MSG_HEADER_LEN) {
+		_msgtype  = read_u16(raw, 0);
+		_sequence = read_u16(raw, 2);
+		_length   = read_u16(raw, 4);
+	}
+}
+
 bool Envelope::pack() {
 	if (!_message) {
 		ERROR("Channel envelope has no message to pack");
@@ -65,9 +73,10 @@ bool Envelope::unpack(const std::map<uint16_t, std::function<std::shared_ptr<Mes
 		return false;
 	}
 
-	const uint16_t msgtype = read_u16(_raw, 0);
-	_sequence = read_u16(_raw, 2);
-	const uint16_t length = read_u16(_raw, 4);
+	/* Header fields were parsed by the constructor; re-reading them here would
+	 * be harmless but would hide the fact that the sequence is already known. */
+	const uint16_t msgtype = _msgtype;
+	const uint16_t length = _length;
 
 	const Bytes body = _raw.mid(Channel::MSG_HEADER_LEN, length);
 
