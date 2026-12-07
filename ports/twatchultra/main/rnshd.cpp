@@ -281,15 +281,34 @@ static int capture_read(void *, char *, int) {
 
 static void send_stream(RNS::Channel &channel, uint16_t stream_id,
                         const uint8_t *data, size_t len, bool eof) {
-	uint32_t budget = channel.mdu();
-	/* Diagnostic: the mdu is what sizes every message, so a zero or tiny value
-	 * here would silently turn the reply into nothing. */
-	rnshd_note("stream %u: %u bytes, mdu=%u", stream_id, (unsigned)len, (unsigned)budget);
-	if (budget <= 2) {
+	/*
+	 * THE BUDGET IS mdu - 8, NOT mdu - 2, AND THE EXTRA 6 IS MEASURED.
+	 *
+	 * Channel::send() rejects a message when its PACKED ENVELOPE exceeds
+	 * mdu(), and the envelope is the 6-byte envelope header plus this
+	 * message's bytes; a StreamData message then carries its own 2-byte
+	 * stream header inside that. So the data a caller may hand over is
+	 * mdu - 6 - 2. Sizing it at mdu - 2 (this code's first version) made
+	 * every full chunk 6 bytes too large and the channel refused it -- but
+	 * only for output longer than one message, so `ls /` at 170 bytes
+	 * worked and `mem heap` at 559 bytes arrived missing its first line:
+	 *
+	 *   stream 1: 559 bytes, mdu=425
+	 *   stream 1: seq ? chunk 423 -> channel refused
+	 *   stream 1: seq 1 chunk 136 last -> queued
+	 *
+	 * That is a silent truncation of the head of any long reply, which is
+	 * the worst shape a shell defect can take.
+	 */
+	static const uint32_t kEnvelopeHeader = 6;   /* Channel::MSG_HEADER_LEN */
+	static const uint32_t kStreamHeader = 2;     /* StreamData stream id + flags */
+	const uint32_t mdu = channel.mdu();
+	rnshd_note("stream %u: %u bytes, mdu=%u", stream_id, (unsigned)len, (unsigned)mdu);
+	if (mdu <= kEnvelopeHeader + 1) {
 		rnshd_note("stream %u: mdu too small, nothing sent", stream_id);
 		return;
 	}
-	budget -= 2;   /* StreamData header */
+	uint32_t budget = mdu - kEnvelopeHeader - kStreamHeader;
 
 	size_t offset = 0;
 	int sent = 0;
