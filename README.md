@@ -188,7 +188,9 @@ Every third-party tree, its author and its licence is listed in
 [`THIRD-PARTY.md`](THIRD-PARTY.md), including the two vendor patches this tree
 carries (MsgPack's `packRawBytes` visibility, and microReticulum built without
 `ARDUINO` through a shim rather than by editing the library).
-The `py` command is [MicroPython](third_party/tdsh/third_party/micropython/README.md)
+
+Remaining attributions in the source tree: the `py` command is
+[MicroPython](third_party/tdsh/third_party/micropython/README.md)
 (MIT; its SHA-256 code from `lib/crypto-algorithms` is public domain), which
 comes with TinyDesk Shell (`third_party/tdsh/third_party/micropython`, its
 port in `third_party/tdsh/python`); TinyDesk adds its own modules in
