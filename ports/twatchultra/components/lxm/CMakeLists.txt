@@ -38,6 +38,19 @@ idf_component_register(
 # third-party code: keep the warnings out of the build log, but keep the
 # exception support microReticulum needs.
 target_compile_options(${COMPONENT_LIB} PRIVATE -w -std=gnu++17 -fexceptions)
+
+# THE SHIM HAS TO REACH THESE SOURCES TOO.
+#
+# LXMF includes Reticulum's headers, which include Utilities/Memory.h, and that
+# header's allocator templates call ps_malloc() when RNS_PSRAM_ALLOCATOR is
+# selected. ps_malloc is provided by the rns component's arduino_shim.h, and a
+# TU compiled WITHOUT it stops at "no arguments to 'ps_malloc'" -- which is
+# exactly how this failed the first time the heap moved to PSRAM. The rns
+# component force-includes the shim for its own sources; this component needs
+# the same treatment, or the allocator choice breaks the build one layer up.
+set(TD_LXMF_CPP_SRC ${TD_LXMF_SRC})
+set_source_files_properties(${TD_LXMF_CPP_SRC} PROPERTIES
+    COMPILE_OPTIONS "-include;${CMAKE_CURRENT_LIST_DIR}/../rns/shim/arduino_shim.h")
 # microLXMF is Arduino code too, so it gets the same shim as microReticulum.
 set_source_files_properties(${TD_LXMF_SRC} PROPERTIES
     COMPILE_OPTIONS "-include;${CMAKE_CURRENT_LIST_DIR}/../rns/shim/arduino_shim.h")

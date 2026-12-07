@@ -88,6 +88,23 @@ set_source_files_properties(${TD_RNS_CPP_SRC} PROPERTIES
 
 target_compile_definitions(${COMPONENT_LIB} PUBLIC
     RNS_LOG_LEVEL=RNS_LOG_LEVEL_WARNING
+    # ASK RETICULUM TO ALLOCATE IN PSRAM, NOT INTERNAL RAM.
+    #
+    # Internal RAM is this board's scarcest pool: the desktop leaves about 32 KB
+    # and a full transport plus LXMF took 13.5 KB of it. microReticulum has an
+    # allocator seam for exactly this, and the containers it keeps for the path
+    # table and destination table are long-lived -- so they belong in the 7.7 MB
+    # of PSRAM that is otherwise idle rather than in the kilobytes that matter.
+    #
+    # RNS_PSRAM_ALLOCATOR is 2. BOARD_HAS_PSRAM is required by Memory.h or the
+    # build stops with an #error. PUBLIC, because the lxm component and main
+    # instantiate templates against the same allocator and must agree.
+    #
+    # The allocator falls back to internal malloc when ps_malloc fails, so a
+    # PSRAM exhaustion degrades rather than faults.
+    BOARD_HAS_PSRAM=1
+    RNS_DEFAULT_ALLOCATOR=2
+    RNS_CONTAINER_ALLOCATOR=2
 )
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     MSGPACK_USE_BOOST=OFF

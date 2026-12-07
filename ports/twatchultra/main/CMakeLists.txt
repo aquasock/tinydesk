@@ -93,7 +93,12 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)
 # abort(). So CONFIG_COMPILER_CXX_EXCEPTIONS=y is set in sdkconfig and applies
 # to the whole project; the -fexceptions below is what the rns component needs
 # for its OWN sources, which are compiled as third-party code.
-set_source_files_properties("reti.cpp" PROPERTIES COMPILE_OPTIONS "-fexceptions")
+# ...and it also needs the Arduino shim, for the same reason the rns component's
+# own sources do: Reticulum's headers reach Utilities/Memory.h, whose allocator
+# templates call ps_malloc() under RNS_PSRAM_ALLOCATOR. Without the shim this
+# file stops at "no arguments to 'ps_malloc'".
+set_source_files_properties("reti.cpp" PROPERTIES COMPILE_OPTIONS
+    "-fexceptions;-include;${CMAKE_CURRENT_LIST_DIR}/../components/rns/shim/arduino_shim.h")
 
 if(TD_IS_SLOTB)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TD_PERSONALITY_SLOTB=1)

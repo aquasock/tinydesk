@@ -110,14 +110,17 @@ static const char *TAG = "reti";
  * bytes of headroom over the high-water mark and well past the port's
  * 2,048-byte rule for a task that runs arbitrary code.
  *
- * WHY THE SECOND CUT. This node is now started from board_shell_task_ready(),
- * which runs immediately after the shell's own 20,480-byte stack was taken. The
- * largest free internal block measured at that point was 15,360 bytes, and an
- * allocation needs ONE contiguous block -- so a 16,384-byte stack could fail to
- * allocate even though the free count looked sufficient. 12,288 sits under that
- * observed ceiling, and `rns` still reports the high-water mark, so the next cut
- * (or a correction upward) is evidence too. */
-#define RETI_TASK_STACK 12288
+ * WHY 8,192 AND NOT PSRAM. Measured high-water marks across announces and a
+ * full LXMF exchange peak at 3,748 bytes, so 8,192 leaves 4,444 -- comfortably
+ * past the port's 2,048-byte floor for a task that runs arbitrary code.
+ *
+ * THE STACK CANNOT MOVE TO PSRAM, and that is a property of the flash, not of
+ * this file. Reticulum::jobs() calls Transport::persist_data() every
+ * PERSIST_INTERVAL (3,600 s) to write the path table, and a flash write disables
+ * the cache that PSRAM is reached through -- so a task running from a PSRAM
+ * stack cannot be executing when that happens. The heap is a different matter
+ * and DOES live in PSRAM now; see components/rns/CMakeLists.txt. */
+#define RETI_TASK_STACK 8192
 
 /* 50 ms, the same tick the Nano port uses: Reticulum::loop() is cheap, and the
  * interface's own polling wants to run often enough that a path request is not
@@ -956,13 +959,44 @@ static int cmd_rns(tdsh_session_t *session, int argc, char **argv)
             printf("rns: starting\n");
             return 0;
         }
+        if (strcmp(argv[1], "persist") == 0)
+        {
+            /* THE FLASH-WRITE PATH, ON DEMAND.
+             *
+             * Reticulum does this itself every PERSIST_INTERVAL (an hour), and
+             * it is the one thing that makes this task unable to run from a
+             * PSRAM stack: the write disables the cache PSRAM is reached
+             * through. Forcing it here means a change to where Reticulum
+             * allocates can be tested in a second rather than waited on for an
+             * hour, which is the difference between catching a fault and
+             * shipping one. */
+            if (s_state != RETI_ONLINE)
+            {
+                printf("rns: not online (%s)\n", reti_state());
+                return 1;
+            }
+            try
+            {
+                RNS::Transport::persist_data();
+                reti_note("persist_data() ok (heap internal=%u)",
+                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+                printf("rns: persisted path table, internal free %u\n",
+                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+                return 0;
+            }
+            catch (const std::exception &e)
+            {
+                printf("rns: persist threw: %s\n", e.what());
+                return 1;
+            }
+        }
         if (strcmp(argv[1], "down") == 0 || strcmp(argv[1], "stop") == 0)
         {
             reti_stop();
             printf("rns: stopping\n");
             return 0;
         }
-        printf("usage: rns [announce|up|down]\n");
+        printf("usage: rns [announce|up|down|persist]\n");
         return 2;
     }
 
@@ -983,7 +1017,7 @@ static int cmd_rns(tdsh_session_t *session, int argc, char **argv)
 
 static const tdsh_command_t s_rns_cmd = {
     "rns",
-    "rns [announce|up|down]",
+    "rns [announce|up|down|persist]",
     "Reticulum node over WiFi: status, announce, start, stop",
     cmd_rns,
     TDSH_CMD_INTERACTIVE,

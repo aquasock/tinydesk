@@ -27,6 +27,38 @@
 #endif
 
 #include "esp_heap_caps.h"
+
+/*
+ * ps_malloc() AND FRIENDS, WHICH BARE ESP-IDF DOES NOT HAVE.
+ *
+ * The Arduino-ESP32 core adds these as thin wrappers over
+ * heap_caps_malloc(MALLOC_CAP_SPIRAM), and microReticulum's PSRAM allocator
+ * (Utilities/Memory.h, RNS_PSRAM_ALLOCATOR) calls ps_malloc directly. Without
+ * them the build stops at "there are no arguments to 'ps_malloc'", which is what
+ * happened the first time this port tried to move Reticulum's heap off internal
+ * RAM.
+ *
+ * The memory they return is ordinary heap, so the library's matching free()
+ * releases it correctly -- no ps_free is needed and none is defined.
+ *
+ * static inline, deliberately: this header is force-included into every C++
+ * translation unit in the component, and a plain definition would be a multiple
+ * definition at link time.
+ */
+static inline void* ps_malloc(size_t size)
+{
+    return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+static inline void* ps_calloc(size_t n, size_t size)
+{
+    return heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+static inline void* ps_realloc(void* ptr, size_t size)
+{
+    return heap_caps_realloc(ptr, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
 #include "esp_random.h"
 #include "esp_rom_sys.h"
 #include "esp_system.h"
