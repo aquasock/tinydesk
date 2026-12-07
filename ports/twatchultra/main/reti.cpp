@@ -191,6 +191,27 @@ static LXMF::LXMRouter *s_lxmf;
 static volatile bool s_lxmf_up;
 static char s_lxmf_hex[33];
 static volatile unsigned s_msg_rx;
+
+/*
+ * A COMMAND FROM A MESSAGE IS RUN ON THE NODE LOOP, NOT IN THE CALLBACK.
+ *
+ * The first version ran it inside the LXMF delivery callback and the board
+ * reboot-looped: the coredump said "A stack overflow in task rns has been
+ * detected". The reason is depth. rnshd_poll() runs from this task's main loop,
+ * near the top of the stack, which is why a shell command fits there. The
+ * delivery callback runs under LXMF::process_inbound(), Reticulum's decrypt and
+ * the proof path, with all of those frames still live below it -- and
+ * tdsh_execute_line() then wants the same budget the desktop gives it. So the
+ * callback now only records what to run, and the loop runs it with the whole
+ * stack available.
+ *
+ * One at a time, like rnsh: a second request while one is pending is refused
+ * rather than queued, because the reply carries one command's output.
+ */
+static volatile bool s_lxm_exec_pending;
+static char s_lxm_exec_line[512];
+static RNS::Identity s_lxm_exec_peer;
+static bool s_lxm_exec_have_peer;
 static char s_last_msg[96];
 static volatile unsigned s_announces;
 
@@ -707,6 +728,62 @@ static std::string lxm_reply_text(const std::string &line)
 }
 
 /*
+ * Send one reply to one peer. The reply is OPPORTUNISTIC rather than the DIRECT
+ * default for the reason TinyNode's notes give: a short line fits one encrypted
+ * packet, and opportunistic needs no link back to a sender that may have
+ * announced once and gone quiet. A reply larger than one packet becomes a
+ * Resource transfer, which is the path that carried the 1192-byte listing.
+ */
+static void lxm_send_reply(const RNS::Identity &peer, const std::string &text)
+{
+    if (!s_lxmf || !peer)
+        return;
+    try
+    {
+        RNS::Destination reply_to(peer, RNS::Type::Destination::OUT,
+                                  RNS::Type::Destination::SINGLE, "lxmf", "delivery");
+        LXMF::LXMessage reply(reply_to, s_lxmf->delivery_destination(),
+                              RNS::Bytes((const uint8_t *)text.data(), text.size()),
+                              RNS::bytesFromString("re"),
+                              LXMF::Type::Message::OPPORTUNISTIC);
+        s_lxmf->handle_outbound(reply);
+        reti_note("LXMF reply queued to %s (%u bytes)",
+                  reply_to.hash().toHex().c_str(), (unsigned)text.size());
+    }
+    catch (const std::exception &e)
+    {
+        reti_note("LXMF reply threw: %s", e.what());
+    }
+}
+
+/*
+ * Run whatever a message asked for, on the node loop rather than in the
+ * delivery callback. Called once per tick; does nothing when nothing is queued.
+ */
+static void lxm_poll(void)
+{
+    if (!s_lxm_exec_pending)
+        return;
+
+    s_lxm_exec_pending = false;
+
+    if (!s_lxm_exec_have_peer)
+        return;
+    s_lxm_exec_have_peer = false;
+
+    const std::string cmd = s_lxm_exec_line;
+    const RNS::Identity peer = s_lxm_exec_peer;
+
+    const int64_t t0 = esp_timer_get_time();
+    reti_note("LXMF exec: %.80s", cmd.c_str());
+    const std::string text = lxm_reply_text(cmd);
+    reti_note("LXMF exec done: %u bytes in %lld ms", (unsigned)text.size(),
+              (long long)((esp_timer_get_time() - t0) / 1000));
+
+    lxm_send_reply(peer, text);
+}
+
+/*
  * A BOOT LOG THAT SURVIVES HAVING NO DESKTOP.
  *
  * Every other channel on this board needs the shell: the Log Viewer is a
@@ -1025,11 +1102,14 @@ static void reti_task(void *arg)
                 RNS::Destination reply_to(it->second, RNS::Type::Destination::OUT,
                                           RNS::Type::Destination::SINGLE, "lxmf", "delivery");
 
-                /* A MESSAGE IS A COMMAND. The body is run through the shell and
-                 * its output goes back as the reply, which is what makes a chat
-                 * client a remote console. Empty bodies and the switch being
-                 * off both fall back to an acknowledgement, so an ordinary
-                 * "hello" still gets an answer worth reading. */
+                /* A MESSAGE IS A COMMAND, BUT IT IS NOT RUN HERE.
+                 *
+                 * This callback is already deep in Reticulum's call chain, so
+                 * the shell's own stack needs more headroom than is left. The
+                 * command is recorded and the node loop runs it -- see
+                 * s_lxm_exec_pending. Anything that cannot be queued is answered
+                 * immediately with a short line, because silence reads as a lost
+                 * message and a peer will retry or give up wrongly. */
                 std::string text;
                 if (!lxm_shell_enabled())
                 {
@@ -1038,8 +1118,6 @@ static void reti_task(void *arg)
                 }
                 else
                 {
-                    /* Strip surrounding whitespace: a chat client may send a
-                     * trailing newline, and the shell would see an empty word. */
                     std::string cmd = body;
                     while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r' || cmd.back() == ' '))
                         cmd.pop_back();
@@ -1051,13 +1129,25 @@ static void reti_task(void *arg)
 
                     if (cmd.empty())
                         text = "TinyDesk watch: send a shell command, e.g. ls /";
+                    else if (s_lxm_exec_pending)
+                        text = "TinyDesk watch: busy with the previous command";
+                    else if (cmd.size() >= sizeof(s_lxm_exec_line))
+                        text = "TinyDesk watch: command line too long";
                     else
                     {
-                        reti_note("LXMF exec: %.80s", cmd.c_str());
-                        text = lxm_reply_text(cmd);
-                        reti_note("LXMF exec done: %u bytes", (unsigned)text.size());
+                        /* Copy everything the loop will need, then let the
+                         * callback return without touching the shell. */
+                        snprintf(s_lxm_exec_line, sizeof(s_lxm_exec_line), "%s", cmd.c_str());
+                        s_lxm_exec_peer = it->second;
+                        s_lxm_exec_have_peer = true;
+                        s_lxm_exec_pending = true;
+                        reti_note("LXMF queued: %.80s", s_lxm_exec_line);
+                        text.clear();   /* the loop answers this one */
                     }
                 }
+                if (text.empty())
+                    return;   /* queued: the node loop replies after running it */
+
                 LXMF::LXMessage reply(reply_to, s_lxmf->delivery_destination(),
                                       RNS::Bytes((const uint8_t *)text.data(), text.size()),
                                       RNS::bytesFromString("re"),
@@ -1233,9 +1323,12 @@ static void reti_task(void *arg)
             ESP_LOGI(TAG, "re-announced (next in %us)", (unsigned)next_announce_s);
         }
 
-        /* Deferred out of the Channel receive path: a command is run here, on
-         * the node task's own tick, so sending replies never happens inside
-         * Channel's receive. */
+        /* Deferred out of the receive paths: a command is run here, on the
+         * node task's own tick with the full stack, so sending replies never
+         * happens inside Channel's receive and a shell command is never run
+         * under Reticulum's own frames. */
+        lxm_poll();
+
         {
             const int64_t poll_t0 = esp_timer_get_time();
             rnshd_poll();
