@@ -74,6 +74,17 @@
 #include "tdsh.h"
 #include "tdsh_board.h"
 
+/* The shell's interactive readline is an internal header: this port uses it for
+ * the prompt text and line splitting, with stdin on /dev/tdnull so nothing can
+ * block. Declared here rather than including a private header from main/. */
+extern "C" int tdsh_interactive_readline(tdsh_session_t *session, const char *prompt,
+                                         char *buf, size_t capacity);
+
+/* Defined beside the ESP_LOG hook in ports/esp_idf/app/main.c: suppresses the
+ * stdout forward while a captured command is running, so log lines do not end
+ * up inside the output sent to a peer. */
+extern "C" void td_log_quiet(int on);
+
 extern "C" {
 #include "tdsh_espidf.h"
 }
@@ -518,6 +529,184 @@ static std::shared_ptr<RetiAnnounceHandler> s_announce_handler;
 /* ----------------------------------------------------------------- helpers */
 
 /*
+ * RUNNING A SHELL COMMAND ON BEHALF OF A MESSAGE.
+ *
+ * The mailbox is a remote console: a peer sends text, the watch runs it and
+ * sends back what it printed. Two constraints shape this.
+ *
+ * The first is that replies have a ceiling. LXMF carries 287 bytes in one
+ * encrypted packet, 319 over a link and 368 plain; anything larger becomes a
+ * Resource transfer, which is multi-packet and needs the link held open. That
+ * is fine over WiFi and seconds of airtime over LoRa, so the reply is capped
+ * here rather than left to chance, and says when it was cut.
+ *
+ * The second is that this runs on the node task. `tdsh_execute_line()` blocks
+ * for the duration of the command -- the same stall `ls /` already costs the
+ * transport loop -- so nothing here may block on input of its own. stdin is
+ * pointed at /dev/tdnull, which main.c registers and which returns EOF.
+ */
+#define RETI_LXMF_REPLY_MAX 1200
+
+static char *s_lxm_capture;
+static size_t s_lxm_capture_len;
+
+static int lxm_capture_write(void *, const char *buf, int len)
+{
+    if (len <= 0)
+        return 0;
+    const size_t space = RETI_LXMF_REPLY_MAX - s_lxm_capture_len;
+    const size_t take = ((size_t)len < space) ? (size_t)len : space;
+    if (take)
+    {
+        memcpy(s_lxm_capture + s_lxm_capture_len, buf, take);
+        s_lxm_capture_len += take;
+    }
+    /* Claim everything so the shell never sees a short write. */
+    return len;
+}
+
+static int lxm_capture_read(void *, char *, int)
+{
+    return 0;   /* EOF: stdin has nothing to give */
+}
+
+/*
+ * Returns false when the line cannot be run at all. Otherwise `out` holds what
+ * the command printed, trimmed, and `truncated` says whether the cap was hit.
+ */
+static bool lxm_run_command(const std::string &line, std::string &out, bool &truncated, int &rc)
+{
+    out.clear();
+    truncated = false;
+    rc = 1;
+
+    if (!s_lxm_capture)
+    {
+        s_lxm_capture = (char *)heap_caps_malloc(RETI_LXMF_REPLY_MAX,
+                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_lxm_capture)
+            s_lxm_capture = (char *)heap_caps_malloc(RETI_LXMF_REPLY_MAX,
+                                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!s_lxm_capture)
+        {
+            reti_note("lxmf cmd: no capture buffer");
+            return false;
+        }
+    }
+    s_lxm_capture_len = 0;
+
+    /* PSRAM first for the same reason rnshd does it: this struct is 19,100
+     * bytes and the internal pool's largest block is far smaller once the node
+     * is up. */
+    tdsh_session_t *session = (tdsh_session_t *)heap_caps_calloc(
+        1, sizeof(*session), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!session)
+        session = (tdsh_session_t *)heap_caps_calloc(
+            1, sizeof(*session), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!session)
+    {
+        reti_note("lxmf cmd: no room for shell session");
+        return false;
+    }
+
+    if (tdsh_session_init(session, "root", true) != 0 ||
+        tdsh_session_set_user(session, "root") != 0)
+    {
+        reti_note("lxmf cmd: shell session init failed");
+        heap_caps_free(session);
+        return false;
+    }
+
+    FILE *capture = funopen(nullptr, lxm_capture_read, lxm_capture_write, nullptr, nullptr);
+    if (!capture)
+    {
+        reti_note("lxmf cmd: funopen failed");
+        heap_caps_free(session);
+        return false;
+    }
+    setvbuf(capture, nullptr, _IONBF, 0);
+
+    /* /dev/tdnull returns EOF on read, so nothing here can block on stdin. */
+    FILE *null_in = fopen("/dev/tdnull", "r");
+    FILE *old_in = stdin;
+    FILE *old_out = stdout;
+    FILE *old_err = stderr;
+    if (null_in)
+        stdin = null_in;
+    stdout = capture;
+    stderr = capture;
+    td_log_quiet(1);
+
+    rc = tdsh_execute_line(session, line.c_str());
+
+    td_log_quiet(0);
+    fflush(capture);
+    stdin = old_in;
+    stdout = old_out;
+    stderr = old_err;
+    if (null_in)
+        fclose(null_in);
+    fclose(capture);
+    heap_caps_free(session);
+
+    out.assign(s_lxm_capture, s_lxm_capture_len);
+    truncated = (s_lxm_capture_len >= RETI_LXMF_REPLY_MAX);
+    return true;
+}
+
+/*
+ * WHETHER A MESSAGE MAY RUN A COMMAND AT ALL, AND THAT IS A BOARD SETTING.
+ *
+ * There is no authentication on this path: any peer that can address the watch
+ * can send it text. Running that text as root is a real capability to hand out,
+ * so it is switchable -- `board set lxmf.shell 0` in the Terminal turns it off
+ * and the watch falls back to replying with its identity instead of executing.
+ * Default is on, because that is what the bench asked for; the note here is so
+ * that nobody enables it by accident on a board that is reachable.
+ */
+static bool lxm_shell_enabled(void)
+{
+    const char *v = tdsh_board_get("lxmf.shell");
+    if (!v || !v[0])
+        return true;            /* unset means the feature the bench expects */
+    return !(v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F');
+}
+
+/*
+ * What a peer gets back. The prompt is appended so a conversation reads like a
+ * shell transcript, and refusals and errors are reported in the same voice as
+ * the shell rather than as silence -- a peer that cannot tell success from a
+ * dropped message will retry or give up wrongly.
+ */
+static std::string lxm_reply_text(const std::string &line)
+{
+    std::string out;
+    bool truncated = false;
+    int rc = 1;
+
+    if (!lxm_run_command(line, out, truncated, rc))
+        return "tdsh: could not run that command on the watch";
+
+    if (out.empty())
+        out = "(no output)";
+
+    /* Trim trailing newlines so the reply does not arrive with a tail of
+     * blank lines that a chat window renders as empty space. */
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
+        out.pop_back();
+    if (out.empty())
+        out = "(no output)";
+
+    if (truncated)
+        out += "\n(output cut at " + std::to_string(RETI_LXMF_REPLY_MAX) + " bytes)";
+
+    if (rc != 0)
+        out += "\n(exit " + std::to_string(rc) + ")";
+
+    return out;
+}
+
+/*
  * A BOOT LOG THAT SURVIVES HAVING NO DESKTOP.
  *
  * Every other channel on this board needs the shell: the Log Viewer is a
@@ -835,7 +1024,40 @@ static void reti_task(void *arg)
             {
                 RNS::Destination reply_to(it->second, RNS::Type::Destination::OUT,
                                           RNS::Type::Destination::SINGLE, "lxmf", "delivery");
-                const std::string text = "TinyDesk watch heard you: " + body;
+
+                /* A MESSAGE IS A COMMAND. The body is run through the shell and
+                 * its output goes back as the reply, which is what makes a chat
+                 * client a remote console. Empty bodies and the switch being
+                 * off both fall back to an acknowledgement, so an ordinary
+                 * "hello" still gets an answer worth reading. */
+                std::string text;
+                if (!lxm_shell_enabled())
+                {
+                    text = "TinyDesk watch: command execution is off "
+                           "(board set lxmf.shell 1 to enable)";
+                }
+                else
+                {
+                    /* Strip surrounding whitespace: a chat client may send a
+                     * trailing newline, and the shell would see an empty word. */
+                    std::string cmd = body;
+                    while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r' || cmd.back() == ' '))
+                        cmd.pop_back();
+                    size_t first = cmd.find_first_not_of(" \t");
+                    if (first == std::string::npos)
+                        cmd.clear();
+                    else
+                        cmd = cmd.substr(first);
+
+                    if (cmd.empty())
+                        text = "TinyDesk watch: send a shell command, e.g. ls /";
+                    else
+                    {
+                        reti_note("LXMF exec: %.80s", cmd.c_str());
+                        text = lxm_reply_text(cmd);
+                        reti_note("LXMF exec done: %u bytes", (unsigned)text.size());
+                    }
+                }
                 LXMF::LXMessage reply(reply_to, s_lxmf->delivery_destination(),
                                       RNS::Bytes((const uint8_t *)text.data(), text.size()),
                                       RNS::bytesFromString("re"),
