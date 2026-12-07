@@ -123,8 +123,16 @@ static const char *TAG = "reti";
  * PERSIST_INTERVAL (3,600 s) to write the path table, and a flash write disables
  * the cache that PSRAM is reached through -- so a task running from a PSRAM
  * stack cannot be executing when that happens. The heap is a different matter
- * and DOES live in PSRAM now; see components/rns/CMakeLists.txt. */
-#define RETI_TASK_STACK 8192
+ * and DOES live in PSRAM now; see components/rns/CMakeLists.txt.
+ *
+ * 20,480 BECAUSE THIS TASK RUNS THE SHELL. 8,192 was measured against
+ * announces and LXMF only, and it was correct for that. rnshd_poll() now calls
+ * tdsh_execute_line() here, and the first real command overflowed the stack --
+ * caught by the coredump as "A stack overflow in task rns has been detected",
+ * because the peer's only symptom is a channel that retries to exhaustion.
+ * The desktop gives the same call 20,480 (TDSH_SHELL_TASK_STACK), and matching
+ * it is the arithmetic that matters rather than a fresh guess. */
+#define RETI_TASK_STACK 20480
 
 /* 50 ms, the same tick the Nano port uses: Reticulum::loop() is cheap, and the
  * interface's own polling wants to run often enough that a path request is not
@@ -550,6 +558,20 @@ static void reti_note_heap(const char *where)
               (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
+static void reti_note_iface(const char *where)
+{
+    /* Whether the announce actually reached the socket. A node that reports
+     * "announced" and a tx count of 0 never put a byte on the wire. */
+    if (!s_udp)
+    {
+        reti_note("%s: no interface handle", where);
+        return;
+    }
+    reti_note("%s: iface online=%d tx=%u rx=%u", where,
+              (int)s_udp.online(), (unsigned)s_udp.txbytes(),
+              (unsigned)s_udp.rxbytes());
+}
+
 static void set_fail(const char *why)
 {
     snprintf(s_fail, sizeof(s_fail), "%s", why ? why : "unknown");
@@ -862,7 +884,20 @@ static void reti_task(void *arg)
      * special configuration beyond a UDP interface on the same port. */
     try
     {
-        s_udp = new UDPInterface();
+        UDPInterface *udp = new UDPInterface();
+        /* WHERE THIS SENDS. The default is Reticulum's broadcast address, and
+         * on this LAN a broadcast from the watch reaches the wired side only
+         * intermittently -- measured 2026-12-07 with a plain socket on 4242
+         * while the watch reported the same announce being sent. Unicast
+         * (TCP telnet) is reliable, so `board set rns.peer <addr>` points the
+         * interface at one peer. Unset keeps upstream's behaviour. */
+        const char *peer = tdsh_board_get("rns.peer");
+        if (peer && peer[0])
+        {
+            udp->forward_host(peer);
+            reti_note("udp forward peer %s", peer);
+        }
+        s_udp = udp;
         s_udp.mode(RNS::Type::Interface::MODE_GATEWAY);
         RNS::Transport::register_interface(s_udp);
         const bool up = s_udp.start();
@@ -891,6 +926,7 @@ static void reti_task(void *arg)
      * destination, the rnsh shell, and, once it exists, the LXMF delivery. */
     s_dest.announce();
     rnshd_announce();
+    reti_note_iface("after boot announce");
     if (s_lxmf)
     {
         try
@@ -920,7 +956,22 @@ static void reti_task(void *arg)
         if (s_stop_req)
             break;
 
-        s_reticulum.loop();
+        /*
+         * TIME THE LOOP, AND SAY SO ONLY WHEN IT IS SLOW. A wedge inside
+         * Reticulum cannot be seen from any other task: `rns` keeps answering
+         * because it runs on the shell's task, and the only symptom is that
+         * announces stop being sent and links stop being answered. The last
+         * note written before the silence is where it stopped.
+         */
+        {
+            const int64_t loop_t0 = esp_timer_get_time();
+            s_reticulum.loop();
+            const int64_t loop_dt = esp_timer_get_time() - loop_t0;
+            if (loop_dt > 200000)
+            {
+                reti_note("loop took %lld ms", (long long)(loop_dt / 1000));
+            }
+        }
 
         /* The router does its own work: decrypting inbound, proving delivery,
          * retrying outbound. It has to be called or messages sit in the store
@@ -941,8 +992,10 @@ static void reti_task(void *arg)
         if (s_announce_req)
         {
             s_announce_req = false;
+            reti_note("announce requested");
             s_dest.announce();
             rnshd_announce();
+            reti_note_iface("after requested announce");
             if (s_lxmf_up)
                 s_lxmf->announce();
             ticks = 0;
@@ -961,7 +1014,15 @@ static void reti_task(void *arg)
         /* Deferred out of the Channel receive path: a command is run here, on
          * the node task's own tick, so sending replies never happens inside
          * Channel's receive. */
-        rnshd_poll();
+        {
+            const int64_t poll_t0 = esp_timer_get_time();
+            rnshd_poll();
+            const int64_t poll_dt = esp_timer_get_time() - poll_t0;
+            if (poll_dt > 200000)
+            {
+                reti_note("rnshd_poll took %lld ms", (long long)(poll_dt / 1000));
+            }
+        }
 
         vTaskDelay(pdMS_TO_TICKS(RETI_TICK_MS));
         ticks++;
@@ -1130,6 +1191,18 @@ static int cmd_rns(tdsh_session_t *session, int argc, char **argv)
            s_last_msg[0] ? ", last: " : "", s_last_msg);
     printf("peers  %d\n", s_peer_count);
     printf("ann    %u accepted\n", s_announces);
+    /* The interface's own byte counters are the only evidence that a packet
+     * left the board and that any arrived: a node can be "online" with a
+     * socket that never transmits, and the two are indistinguishable from the
+     * peer's side. rx staying 0 while tx climbs is a one-way network; both 0
+     * means nothing was ever sent. */
+    if (s_state == RETI_ONLINE)
+    {
+        printf("iface  online %d, tx %u, rx %u\n",
+               (int)s_udp.online(),
+               (unsigned)s_udp.txbytes(),
+               (unsigned)s_udp.rxbytes());
+    }
     printf("stack  %u bytes free (of %u)\n", reti_stack_free(), (unsigned)RETI_TASK_STACK);
     printf("heap   internal %u, psram %u\n",
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),

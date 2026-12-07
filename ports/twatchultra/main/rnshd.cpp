@@ -41,6 +41,13 @@ extern "C" {
 #include "tdsh_espidf.h"
 }
 
+/*
+ * Defined in ports/esp_idf/app/main.c beside the ESP_LOG hook. While a command's
+ * stdout is captured, ESP_LOG must not also go to stdout, or the peer receives
+ * the log line -- colour codes and all -- mixed into the command's output.
+ */
+extern "C" void td_log_quiet(int on);
+
 static const char *TAG = "rnshd";
 
 /*
@@ -275,10 +282,17 @@ static int capture_read(void *, char *, int) {
 static void send_stream(RNS::Channel &channel, uint16_t stream_id,
                         const uint8_t *data, size_t len, bool eof) {
 	uint32_t budget = channel.mdu();
-	if (budget <= 2) return;
+	/* Diagnostic: the mdu is what sizes every message, so a zero or tiny value
+	 * here would silently turn the reply into nothing. */
+	rnshd_note("stream %u: %u bytes, mdu=%u", stream_id, (unsigned)len, (unsigned)budget);
+	if (budget <= 2) {
+		rnshd_note("stream %u: mdu too small, nothing sent", stream_id);
+		return;
+	}
 	budget -= 2;   /* StreamData header */
 
 	size_t offset = 0;
+	int sent = 0;
 	do {
 		size_t chunk = len - offset;
 		if (chunk > budget) chunk = budget;
@@ -286,9 +300,19 @@ static void send_stream(RNS::Channel &channel, uint16_t stream_id,
 		RNS::Bytes part(data ? data + offset : nullptr, chunk);
 		bool last = (offset + chunk) >= len;
 
-		channel.send(std::make_shared<StreamDataMessage>(stream_id, part, last && eof));
+		auto env = channel.send(
+			std::make_shared<StreamDataMessage>(stream_id, part, last && eof));
+		if (env) {
+			rnshd_note("stream %u: seq %u chunk %u%s -> queued", stream_id,
+			           (unsigned)env->sequence(), (unsigned)chunk, last ? " last" : "");
+			sent++;
+		} else {
+			rnshd_note("stream %u: seq ? chunk %u -> channel refused",
+			           stream_id, (unsigned)chunk);
+		}
 		offset += chunk;
 	} while (offset < len);
+	rnshd_note("stream %u: %d message(s) queued", stream_id, sent);
 }
 
 /*
@@ -302,8 +326,17 @@ static void send_stream(RNS::Channel &channel, uint16_t stream_id,
 static void run_and_reply(const std::string &line) {
 	if (!s_channel || !s_link) {
 		ESP_LOGW(TAG, "no channel or link for command");
+		rnshd_note("run: no channel or link");
 		return;
 	}
+
+	/* Diagnostic: the two numbers that say whether a reply can be sent at all
+	 * and how much internal RAM is left while the shell session is built. */
+	rnshd_note("run: begin \"%.80s\" mdu=%u ready=%d internal=%u link=%d",
+	           line.c_str(), (unsigned)s_channel.mdu(),
+	           (int)s_channel.is_ready_to_send(),
+	           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+	           (int)s_link.status());
 
 	if (!s_capture) {
 		s_capture = (char *)heap_caps_malloc(RNSHD_CAPTURE_MAX,
@@ -314,42 +347,82 @@ static void run_and_reply(const std::string &line) {
 		}
 		if (!s_capture) {
 			ESP_LOGE(TAG, "cannot allocate capture buffer");
+			rnshd_note("run: cannot allocate %d-byte capture buffer", RNSHD_CAPTURE_MAX);
 			return;
 		}
 	}
 	s_capture_len = 0;
 	s_capture_truncated = false;
 
+	/*
+	 * THE SHELL SESSION MUST BE ABLE TO GO TO PSRAM.
+	 *
+	 * It is 19,100 bytes and the internal pool here is about 53 KB free with
+	 * a largest block of 31,744 straight after boot -- which reads as if it
+	 * fits and does not, because every other allocation this port makes is
+	 * taking bricks out of that same block. The failure is silent from the
+	 * peer's side: rnsh sees its channel exhaust its retries and reports
+	 * nothing, which is exactly how entry 38 recorded "command execution does
+	 * not work".
+	 *
+	 * The struct is plain data -- strings, counters, FILE pointers whose
+	 * buffers live elsewhere -- so PSRAM is a legitimate home for it. This is
+	 * not the USB-005 rule: that one is about task STACKS, which cannot live
+	 * behind a cache that a flash write disables.
+	 */
 	tdsh_session_t *session = (tdsh_session_t *)heap_caps_calloc(
 		1, sizeof(*session), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	const char *session_where = "internal";
+	if (!session) {
+		session = (tdsh_session_t *)heap_caps_calloc(
+			1, sizeof(*session), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+		session_where = "psram";
+	}
 	if (!session) {
 		ESP_LOGE(TAG, "cannot allocate shell session");
+		rnshd_note("run: no room for %u-byte session (internal free=%u largest=%u)",
+		           (unsigned)sizeof(*session),
+		           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+		           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 		return;
 	}
+	rnshd_note("run: session in %s", session_where);
 
 	int rc = 1;
 	if (tdsh_session_init(session, "root", true) != 0 ||
 	    tdsh_session_set_user(session, "root") != 0) {
 		ESP_LOGE(TAG, "cannot initialise shell session");
+		rnshd_note("run: shell session init failed");
 		heap_caps_free(session);
 		return;
 	}
 
 	s_capture_io = funopen(nullptr, capture_read, capture_write, nullptr, nullptr);
 	if (!s_capture_io) {
+		rnshd_note("run: funopen failed");
 		heap_caps_free(session);
 		return;
 	}
 	setvbuf(s_capture_io, nullptr, _IONBF, 0);
 
+	/*
+	 * LOG BEFORE REDIRECTING. Every ESP_LOG line goes to stdout, so a log call
+	 * made while stdout is the capture buffer lands in the reply, complete
+	 * with its level colour. Measured 2026-12-07: the peer's stream began
+	 * "\x1b[0;32mI (23011) rnshd: exec: ls /\x1b[0m" ahead of the real output.
+	 */
+	ESP_LOGI(TAG, "exec: %s", line.c_str());
+	rnshd_note("exec: %.120s", line.c_str());
+
 	FILE *old_out = stdout;
 	FILE *old_err = stderr;
 	stdout = s_capture_io;
 	stderr = s_capture_io;
+	td_log_quiet(1);
 
-	ESP_LOGI(TAG, "exec: %s", line.c_str());
-	rnshd_note("exec: %.120s", line.c_str());
 	rc = tdsh_execute_line(session, line.c_str());
+
+	td_log_quiet(0);
 	fflush(s_capture_io);
 
 	stdout = old_out;
@@ -362,10 +435,18 @@ static void run_and_reply(const std::string &line) {
 	/* Hand the output back, then the exit status. */
 	send_stream(s_channel, RNSHD_STDOUT, (const uint8_t *)s_capture, s_capture_len, true);
 	send_stream(s_channel, RNSHD_STDERR, nullptr, 0, true);
-	s_channel.send(std::make_shared<CommandExitedMessage>(rc));
 
-	ESP_LOGI(TAG, "command done rc=%d out=%u%s", rc, (unsigned)s_capture_len,
-	         s_capture_truncated ? " (truncated)" : "");
+	auto exit_env = s_channel.send(std::make_shared<CommandExitedMessage>(rc));
+	rnshd_note("run: exited rc=%d seq %s", rc,
+	           exit_env ? std::to_string(exit_env->sequence()).c_str() : "refused");
+
+	/* The state after the burst separates "sent but never proved" from "never
+	 * sent": a reply left unproved keeps the link up while no_inbound grows. */
+	rnshd_note("run: after send link=%d no_in=%dms no_out=%dms",
+	           (int)s_link.status(),
+	           (int)(s_link.no_inbound_for() * 1000.0),
+	           (int)(s_link.no_outbound_for() * 1000.0));
+
 	rnshd_note("command done rc=%d out=%u", rc, (unsigned)s_capture_len);
 }
 
@@ -392,8 +473,14 @@ static bool on_message(std::shared_ptr<RNS::MessageBase> message) {
 	}
 
 	case RNSHD_VERSION:
-		/* Reply so the peer records our version; harmless if it does not need it. */
-		s_channel.send(std::make_shared<VersionInfoMessage>());
+		/* Reply so the peer records our version; harmless if it does not need
+		 * it -- but only if it actually leaves, which is why the result is
+		 * logged. */
+		{
+			auto reply = s_channel.send(std::make_shared<VersionInfoMessage>());
+			rnshd_note("version reply: %s (link status=%d)",
+			           reply ? "queued" : "REFUSED", (int)s_link.status());
+		}
 		break;
 
 	case RNSHD_NOOP:
@@ -408,9 +495,10 @@ static bool on_message(std::shared_ptr<RNS::MessageBase> message) {
 
 static void on_link_established(RNS::Link &link) {
 	ESP_LOGI(TAG, "rnsh link established");
-	rnshd_note("rnsh link established");
 	s_link = link;
 	s_channel = link.get_channel();
+	rnshd_note("rnsh link established: link status=%d channel=%d",
+	           (int)s_link.status(), (int)(s_channel ? 1 : 0));
 
 	s_channel.register_message_type(RNSHD_NOOP, []() {
 		return std::static_pointer_cast<RNS::MessageBase>(std::make_shared<NoopMessage>());
@@ -427,8 +515,22 @@ static void on_link_established(RNS::Link &link) {
 
 	s_channel.add_message_handler(on_message);
 
-	/* Offer our version immediately, as a server does. */
-	s_channel.send(std::make_shared<VersionInfoMessage>());
+	/*
+	 * DO NOT SEND AN UNSOLICITED VERSION HERE.
+	 *
+	 * This used to send one the moment the link came up, and the real rnsh
+	 * client answered "Protocol error" every time while a local probe worked.
+	 * The reason is sequence 0: the server's link-established callback fires
+	 * as the link goes ACTIVE, which is before the initiator has created its
+	 * Channel with get_channel(). A CHANNEL packet that arrives before that
+	 * has no registered type or handler to receive it, so the client drops
+	 * seq 0 -- and then drops the version reply we send in answer to its own
+	 * VersionInfo, because that reply is seq 1 and the client is waiting for
+	 * seq 0. That is the same "behind" rule that bit the receive path.
+	 *
+	 * The peer asks for a version (rnsh does immediately); replying then is
+	 * both sufficient and correctly ordered.
+	 */
 }
 
 /* --------------------------------------------------------------- public */

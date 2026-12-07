@@ -51,6 +51,19 @@ public:
 	virtual void stop();
 	virtual void loop();
 
+	/*
+	 * Where this interface sends. The default is the broadcast address
+	 * (DEFAULT_UDP_REMOTE_HOST), which is what Reticulum assumes and what
+	 * upstream does. On a network whose AP does not flood client broadcasts,
+	 * a unicast peer is the only way to be heard -- measured on the T-Watch
+	 * Ultra, where announces reached the wired side intermittently and never
+	 * while a plain socket was listening. Called before start().
+	 */
+	void forward_host(const char* host)
+	{
+		if (host && host[0]) _remote_host = host;
+	}
+
 	virtual inline std::string toString() const { return "UDPInterface[" + _name + "/" + _local_host + ":" + std::to_string(_local_port) + "]"; }
 	//virtual inline std::string toString() const { return "UDPInterface[" + name() + "]"; }
 

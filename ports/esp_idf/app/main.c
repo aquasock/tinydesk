@@ -710,6 +710,23 @@ static void fill_sysinfo(void)
       /* ----------------------------------------------------- log capture */
 
 static vprintf_like_t s_prev_vprintf;
+
+/*
+ * WHILE THE SESSION OWNS stdout, KEEP ESP_LOG OUT OF IT.
+ *
+ * log_hook appends to the Log Viewer AND forwards to ESP-IDF's stdout logger.
+ * A remote shell that captures stdout therefore receives every ESP_LOG line
+ * as part of the command's output -- with its level colour -- which is what a
+ * peer saw on 2026-12-07 ahead of the first `ls /`. The flag below suppresses
+ * only the stdout forward; the Log Viewer still gets everything, which is the
+ * record that survives the session.
+ */
+static volatile int s_log_quiet;
+
+void td_log_quiet(int on)
+{
+    s_log_quiet = on ? 1 : 0;
+}
 static portMUX_TYPE s_log_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void log_lock(void *ctx)
@@ -733,6 +750,8 @@ static int log_hook(const char *fmt, va_list ap)
     vsnprintf(line, sizeof(line), fmt, copy);
     va_end(copy);
     td_log_append(0, line);
+    if (s_log_quiet)
+        return 0;
     return s_prev_vprintf ? s_prev_vprintf(fmt, ap) : 0;
 }
 
