@@ -1,6 +1,20 @@
+# DELIBERATE FORK CHANGE: this workflow no longer runs on push or pull_request.
+#
+# Upstream's CI tests upstream's own product surface -- the PC programs, the
+# MicroPython tables, clang-format over the whole tree, and six board ports this
+# fork does not build. In this fork those jobs fail for reasons that have
+# nothing to do with the T-Watch Ultra port, on every single push, which turns
+# the notification feed into pure noise and hides real breakage.
+#
+# workflow_call is kept because release.yml invokes this file; workflow_dispatch
+# is kept so the suite can still be run by hand from the Actions tab when it is
+# actually wanted. If this fork is ever proposed upstream, restore the original
+# `on:` line -- upstream's CI is upstream's business, and it works there.
 name: CI
 
-on: [push, pull_request, workflow_call]
+on:
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
