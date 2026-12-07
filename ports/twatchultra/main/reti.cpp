@@ -1206,7 +1206,24 @@ static void reti_task(void *arg)
         const char *peer = tdsh_board_get("rns.peer");
         if (peer && peer[0])
         {
-            udp->forward_host(peer);
+            /* "host" or "host:port". The port form exists so one host can run
+             * several boards: each board sends to its own host port, because a
+             * UDP interface forwards to one address:port and only one socket
+             * can own a port. A host with a transport node then tells them
+             * apart. Bare host keeps Reticulum's 4242. */
+            std::string hostport = peer;
+            const size_t colon = hostport.rfind(':');
+            if (colon != std::string::npos && colon + 1 < hostport.size())
+            {
+                const std::string port_str = hostport.substr(colon + 1);
+                const int port = atoi(port_str.c_str());
+                if (port > 0 && port < 65536)
+                {
+                    udp->forward_port(port);
+                    hostport = hostport.substr(0, colon);
+                }
+            }
+            udp->forward_host(hostport.c_str());
             reti_note("udp forward peer %s", peer);
         }
         s_udp = udp;

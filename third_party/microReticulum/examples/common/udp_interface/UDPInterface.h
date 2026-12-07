@@ -64,6 +64,17 @@ public:
 		if (host && host[0]) _remote_host = host;
 	}
 
+	/*
+	 * The peer's UDP port. Defaults to 4242, which is Reticulum's convention
+	 * and what a board using stock settings expects. A host running several
+	 * boards needs each on its own port, because one interface forwards to one
+	 * address:port and only one socket can own a port.
+	 */
+	void forward_port(int port)
+	{
+		if (port > 0 && port < 65536) _remote_port = port;
+	}
+
 	virtual inline std::string toString() const { return "UDPInterface[" + _name + "/" + _local_host + ":" + std::to_string(_local_port) + "]"; }
 	//virtual inline std::string toString() const { return "UDPInterface[" + name() + "]"; }
 
