@@ -16,6 +16,9 @@
 
 #include "Destination.h"
 #include "Type.h"
+// For the Channel returned by get_channel(). Channel.h pulls in Destination.h
+// and Type.h only, so this is not circular; it forward-declares Packet itself.
+#include "Channel.h"
 
 #include <memory>
 #include <cassert>
@@ -225,6 +228,19 @@ namespace RNS {
 		void request_resource_concluded(const Resource& resource);
 		void response_resource_concluded(const Resource& resource);
 		//z const Channel& get_channel();
+		/*
+		 * The Channel carried by this link, created on first use.
+		 *
+		 * The reference returns a Channel obtained from the link and cached on
+		 * it; this is the same contract, and the same lifetime: the Channel and
+		 * its outlet live on the Link's shared state, so a Channel reference
+		 * stays valid while the Link handle does.
+		 *
+		 * Message types are NOT registered here -- the caller owns the
+		 * protocol it speaks, and registering rnsh's types inside the stack
+		 * would put an application's wire format in the transport library.
+		 */
+		Channel& get_channel();
 		void receive(const Packet& packet);
 		const Bytes encrypt(const Bytes& plaintext);
 		const Bytes decrypt(const Bytes& ciphertext);

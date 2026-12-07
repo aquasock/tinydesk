@@ -903,8 +903,13 @@ bool PacketReceipt::validate_link_proof(const Bytes& proof, const Link& link, co
 		Bytes proof_hash = proof.left(Type::Identity::HASHLENGTH/8);
 		Bytes signature = proof.mid(Type::Identity::HASHLENGTH/8, Type::Identity::SIGLENGTH/8);
 		if (proof_hash == _object->_hash) {
-			//z if (link.validate(signature, _object->_hash)) {
-			if (false) {
+			// z-line restored: this is the reference's
+			//   proof_valid = link.validate(signature, self.hash)
+			// and it was replaced by `if (false)` during the port, which made
+			// every link packet receipt stay SENT for ever. Channel's retries
+			// ride on this receipt, so no proof could ever conclude and every
+			// channel message was retransmitted until the budget ran out.
+			if (const_cast<Link&>(link).validate(signature, _object->_hash)) {
 				_object->_status = DELIVERED;
 				_object->_proved = true;
 				_object->_concluded_at = OS::time();

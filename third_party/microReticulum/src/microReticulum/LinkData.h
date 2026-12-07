@@ -85,6 +85,10 @@ namespace RNS {
 		Interface _attached_interface = {Type::NONE};
 		Identity __remote_identity = {Type::NONE};
 		Channel _channel = {Type::NONE};
+		// The outlet a Channel transmits through. Owned here because the
+		// Channel holds a bare pointer to it and the Link owns the Channel:
+		// one lifetime, no dangling.
+		std::shared_ptr<ChannelOutlet> _channel_outlet;
 		double _establishment_timeout = 0.0;
 		Bytes _request_data;
 		Packet _packet = {Type::NONE};

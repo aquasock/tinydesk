@@ -84,6 +84,8 @@ extern "C" {
 #include <microReticulum/Transport.h>
 #include <microReticulum/Utilities/OS.h>
 #include <microReticulum/Identity.h>
+#include <microReticulum/Link.h>
+#include <microReticulum/Channel.h>
 
 #include "UDPInterface.h"
 
@@ -177,6 +179,87 @@ static RNS::Reticulum s_reticulum({RNS::Type::NONE});
 static RNS::Identity s_identity({RNS::Type::NONE});
 static RNS::Destination s_dest({RNS::Type::NONE});
 static RNS::Interface s_udp({RNS::Type::NONE});
+
+/* ------------------------------------------------- the Channel probe type */
+
+static void reti_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/*
+ * A deliberately trivial Channel message, used to prove the Channel substrate
+ * end to end before an rnsh shell rides on it.
+ *
+ * MSGTYPE 0x0001 is chosen to sit outside both reservations: below 0xf000, so
+ * it is not a system type, and outside rnsh's 0xAC00-0xACFF block, so it can
+ * never be mistaken for a shell message. A peer echoes the body straight back,
+ * which exercises framing, sequencing, proofs, retries and the receive ring
+ * without any application logic in the way -- if an echo round-trips, the
+ * Channel layer works and anything that fails later is the shell's fault, not
+ * the transport's.
+ *
+ * Kept after the shell lands as a diagnostic: "chanping" answers "is the link
+ * healthy" without needing a shell session.
+ */
+class ChanProbeMessage : public RNS::MessageBase {
+public:
+	static const uint16_t MSGTYPE = 0x0001;
+
+	ChanProbeMessage() {}
+	explicit ChanProbeMessage(const RNS::Bytes &body) : _body(body) {}
+
+	uint16_t msgtype() const override { return MSGTYPE; }
+
+	RNS::Bytes pack() const override { return _body; }
+
+	bool unpack(const RNS::Bytes &raw) override {
+		_body = raw;
+		return true;
+	}
+
+	const RNS::Bytes &body() const { return _body; }
+
+private:
+	RNS::Bytes _body;
+};
+
+/*
+ * A link was established to this node. Open the Channel, register the probe
+ * type, and echo every probe back.
+ *
+ * The echo runs on the node task, inside Reticulum's loop, so it must not
+ * block: send() is non-blocking (it queues the packet and arms a receipt), and
+ * delivery is confirmed asynchronously by the proof path.
+ */
+static void reti_on_link_established(RNS::Link &link) {
+	RNS::Channel &channel = link.get_channel();
+
+	channel.register_message_type(ChanProbeMessage::MSGTYPE, []() {
+		return std::static_pointer_cast<RNS::MessageBase>(
+			std::make_shared<ChanProbeMessage>());
+	});
+
+	channel.add_message_handler([channel](std::shared_ptr<RNS::MessageBase> message) mutable -> bool {
+		/*
+		 * Dispatch on MSGTYPE, not on the C++ type: this build runs -fno-rtti,
+		 * so dynamic_pointer_cast is unavailable. MSGTYPE is the protocol's own
+		 * tag anyway, so it is the honest discriminator.
+		 */
+		if (!message || message->msgtype() != ChanProbeMessage::MSGTYPE) return false;
+
+		auto probe = std::static_pointer_cast<ChanProbeMessage>(message);
+
+		reti_note("chan probe rx: %u bytes", (unsigned)probe->body().size());
+
+		/* Echo it straight back. This closes the loop the test needs: a
+		 * round trip proves framing in both directions, our sequence numbers
+		 * are acceptable to the reference, and the peer's proofs reach us. */
+		channel.send(std::make_shared<ChanProbeMessage>(probe->body()));
+
+		return false;
+	});
+
+	reti_note("link established, channel open (mdu %u, rtt %.3f)",
+		(unsigned)channel.mdu(), (double)link.rtt());
+}
 
 /* ------------------------------------------------------- the file adapter */
 
@@ -653,6 +736,26 @@ static void reti_task(void *arg)
         snprintf(s_dest_hex, sizeof(s_dest_hex), "%s", dh.c_str());
     }
     ESP_LOGI(TAG, "destination %s (identity %s)", s_dest_hex, s_hash_hex);
+
+    /*
+     * PROVE_ALL AND AN ESTABLISHED CALLBACK -- both required before a peer can
+     * open a Channel here.
+     *
+     * Reticulum's default proof strategy is PROVE_NONE, which is the right
+     * default for a node that only announces. A Channel's reliability is
+     * built on packet proofs, so a destination that never proves can receive
+     * a channel message but the sender's receipt never concludes and its
+     * retry budget burns. PROVE_ALL is what the reference's rnsh listener
+     * sets for exactly this reason.
+     *
+     * Note this alone is not sufficient for CHANNEL traffic on this port:
+     * Link::receive proves incoming channel packets directly, because the
+     * Destination a link is built from carries the packet's hash and not the
+     * owner's callback state. The strategy is still set so that ordinary
+     * link data is proved too.
+     */
+    s_dest.set_proof_strategy(RNS::Type::Destination::PROVE_ALL);
+    s_dest.set_link_established_callback(reti_on_link_established);
 
     /*
      * THE MAILBOX. Reticulum gives the watch an ADDRESS -- something to be

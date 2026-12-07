@@ -45,6 +45,10 @@ if(NOT EXISTS "${TD_RNS_DEPS}/ArduinoJson/src/ArduinoJson.h")
         "microReticulum dependencies not found at TD_RNS_DEPS='${TD_RNS_DEPS}'.")
 endif()
 
+# NOTE: CONFIGURE_DEPENDS cannot be used here. ESP-IDF evaluates component
+# CMakeLists in script mode (-P), and CMake rejects CONFIGURE_DEPENDS there.
+# A new .cpp in the vendored tree therefore needs one clean reconfigure; this
+# glob does pick it up once that happens.
 file(GLOB_RECURSE TD_RNS_SRC "${TD_RNS_DIR}/src/microReticulum/*.cpp")
 # ArduinoJson is header-only for the parts microReticulum uses; the Crypto
 # library is not -- its .cpp files have to be compiled in.

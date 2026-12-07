@@ -46,11 +46,33 @@ stay updatable from upstream.
   `Unpacker::indices` made public. microLXMF uses both, and 0.4.2 keeps them
   private. Upstream's CI only builds that path for native targets, so the
   Arduino/ESP32 path fails against a stock copy.
-- **microReticulum** — no source change. The UDP interface is compiled with
-  `ARDUINO` undefined so it takes its POSIX socket path, and the Arduino
-  identifiers it still needs are supplied by
+- **microReticulum** — no source change for the UDP interface. The UDP
+  interface is compiled with `ARDUINO` undefined so it takes its POSIX socket
+  path, and the Arduino identifiers it still needs are supplied by
   `ports/twatchultra/components/rns/shim/arduino_shim.h` rather than by editing
   the library.
+- **microReticulum — Channel implemented** (this fork's work, not upstream's).
+  Upstream declares `Channel` and never implements it: `Channel.h` was an empty
+  shell, `Link::get_channel()` and the `CHANNEL` case in `Link::receive()` were
+  commented out. Files **added**: `Channel.{h,cpp}` and
+  `LinkChannelOutlet.{h,cpp}`, ported from the MIT Python reference
+  `RNS/Channel.py`. Files **modified**: `Link.{h,cpp}` (`get_channel()`, the
+  `CHANNEL` receive case with its decryption and proof), `LinkData.h` (outlet
+  ownership), `Packet.{h,cpp}`. Three of those modifications repair defects that
+  would otherwise make Channel silently unreliable; each is commented at its
+  site and listed here because they change behaviour outside `Channel`:
+  - `PacketReceipt::validate_link_proof` had `if (false)` where the reference
+    calls `link.validate(signature, hash)`. Every link packet receipt therefore
+    stayed `SENT` for ever. Channel's reliability is built on those receipts, so
+    without this every channel message would be retransmitted until the retry
+    budget expired and the link was torn down.
+  - `PacketReceipt::set_timeout` took `int16_t`; the reference's Channel backoff
+    is fractional (as low as 0.025 s), so timeouts truncated to zero and fired
+    immediately. Widened to `double`. Existing callers pass whole seconds and
+    are unaffected.
+  - `Destination` defaults to `PROVE_NONE`; the watch's destination now sets
+    `PROVE_ALL` so ordinary link data is proved too. Incoming `CHANNEL` packets
+    are proved directly by `Link::receive`, which is what the reference does.
 - **gnuboy, nofrendo, micro-flac** — vendored unmodified.
 
 ## The Reticulum protocol

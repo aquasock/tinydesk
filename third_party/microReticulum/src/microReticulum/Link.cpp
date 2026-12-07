@@ -15,6 +15,7 @@
 #include "Link.h"
 
 #include "LinkData.h"
+#include "LinkChannelOutlet.h"
 #include "Resource.h"
 #include "Reticulum.h"
 #include "Transport.h"
@@ -836,7 +837,7 @@ void Link::link_closed() {
 		resource.cancel();
 	}
 	if (_object->_channel) {
-		_object->_channel._shutdown();
+		_object->_channel.shutdown();
 	}
 
 	_object->_prv.reset();
@@ -1132,18 +1133,22 @@ void Link::response_resource_concluded(const Resource& resource) {
 }
 
 
-/*z
-"""
-Get the ``Channel`` for this link.
-
-:return: ``Channel`` object
-"""
-void Link::get_channel() {
+Channel& Link::get_channel() {
 	assert(_object);
-	if _object->_channel is None:
-		_object->_channel = Channel(LinkChannelOutlet(self))
-	return _object->_channel
-*/
+
+	if (!_object->_channel) {
+		/*
+		 * One outlet per link, owned by the link's shared state. The Channel
+		 * holds a bare pointer to it, so the two lifetimes have to match and
+		 * living on _object is what makes them match.
+		 */
+		auto outlet = std::make_shared<LinkChannelOutlet>(*this);
+		_object->_channel_outlet = outlet;
+		_object->_channel = Channel(outlet.get());
+	}
+
+	return _object->_channel;
+}
 
 void Link::receive(const Packet& packet) {
 	assert(_object);
@@ -1486,24 +1491,37 @@ void Link::receive(const Packet& packet) {
 					}
 					break;
 				}
-/*z
 				case Type::Packet::CHANNEL:
 				{
 					TRACEF("Link %s received DATA packet with context CHANNEL", hash().toHex().c_str());
-					//z if (!_object->_channel) {
-					if (true) {
-						DEBUG(f"Channel data received without open channel")
+					if (_object->_channel) {
+						const Bytes plaintext = decrypt(packet.data());
+						if (plaintext) {
+							/*
+							 * Prove FIRST, then hand the plaintext up. The
+							 * sender's receipt concludes on this proof, and its
+							 * retry timer is already running: proving after the
+							 * channel callback has done its work can turn a slow
+							 * receiver into a spurious retransmission.
+							 *
+							 * prove_packet() rather than prove() because prove()
+							 * needs an inbound packet's _link to be populated, and
+							 * Transport only sets that for PROOF packets, not for
+							 * DATA. Here the link is simply `this`, so there is
+							 * nothing to look up and nothing to guess.
+							 */
+							const_cast<Packet&>(packet).link(*this);
+							prove_packet(packet);
+							should_query = true;
+
+							_object->_channel.receive(plaintext);
+						}
 					}
 					else {
-						//z packet.prove();
-						//z plaintext = decrypt(packet.data());
-						//z if (plaintext) {
-						//z 	_object->_channel._receive(plaintext);
-						//z }
+						DEBUG("Channel data received without open channel");
 					}
 					break;
 				}
-*/
 				default:
 					WARNINGF("Link %s received DATA packet with UNKNOWN context!", hash().toHex().c_str());
 					break;

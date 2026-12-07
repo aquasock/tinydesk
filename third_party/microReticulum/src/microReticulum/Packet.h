@@ -106,7 +106,16 @@ namespace RNS {
 		void check_timeout();
 
 		// :param timeout: The timeout in seconds.
-		inline void set_timeout(int16_t timeout) { assert(_object); _object->_timeout = timeout; }
+		//
+		// WIDENED FROM int16_t FOR CHANNEL SUPPORT. The Python reference keeps
+		// the timeout as a float, and Channel's retry backoff
+		// (1.5^tries * max(rtt*2.5, 0.025) * (ring+1.5)) is below one second
+		// on a fast link. An integer setter truncated those to 0 and
+		// is_timed_out() then fired on the very next tick, which presents as
+		// instant retransmission and a torn-down link. Declaring it double
+		// matches the reference and changes no existing caller, because every
+		// current one passes whole seconds.
+		inline void set_timeout(double timeout) { assert(_object); _object->_timeout = timeout; }
 
 		// Deprecated function-pointer setter retained for source compat
 		// with existing firmware; new code should use set_delivery_handler
@@ -175,7 +184,7 @@ namespace RNS {
 			double _concluded_at = 0;
 			// CBA TODO This shoujld almost certainly not be a reference but we have an issue with circular dependency between Packet and PacketReceipt
 			//Packet _proof_packet = {Type::NONE};
-			int16_t _timeout = 0;
+			double _timeout = 0;
 		friend class PacketReceipt;
 		};
 		std::shared_ptr<Object> _object;
