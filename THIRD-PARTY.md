@@ -1,0 +1,93 @@
+# Third-party code and credits
+
+This firmware is a fork of [TinyDesk](https://github.com/tinydesk-project/tinydesk),
+which is MIT. The fork is distributed under **GPL-3.0** (see `LICENSE`) because it
+links [microLXMF](#the-tree) and wolfSSL, both GPL-3.0-compatible copyleft
+libraries — a work that links them must be distributed under the GPL as a whole.
+The upstream MIT notice is preserved verbatim in `LICENSE-MIT`, because MIT
+requires that notice to travel with the code it covers.
+
+Nothing here is this project's own work. Every entry below names the author to
+credit and the licence it arrives under. If you believe an attribution is wrong
+or missing, that is a bug — please report it.
+
+## The tree
+
+| Path | Project | Author / copyright | Licence |
+|---|---|---|---|
+| — | **TinyDesk** (upstream, this fork's base) | The TinyDesk Authors | MIT (`LICENSE-MIT`) |
+| `third_party/tdsh` | **TinyDesk Shell** (`tdsh`) submodule | The TinyDesk Authors | MIT |
+| `third_party/microReticulum` | **microReticulum** 0.5.0 — C++ Reticulum port | Chad Attermann | Apache-2.0 |
+| `third_party/microLXMF` | **microLXMF** — LXMF messaging on microReticulum | Torlando Tech LLC (Chad Attermann) | **GPL-3.0-only** |
+| `third_party/MsgPack-vendored` | **MsgPack** 0.4.2 | hideakitai | MIT |
+| `third_party/arduino/ArduinoJson` | **ArduinoJson** | Benoit Blanchon | MIT |
+| `third_party/arduino/ArxContainer` | **ArxContainer** | hideakitai | MIT |
+| `third_party/arduino/ArxTypeTraits` | **ArxTypeTraits** | hideakitai | MIT |
+| `third_party/arduino/Crypto` | **Crypto** — Arduino crypto library | Rhys Weatherley; 2024 fork by Chad Attermann | MIT |
+| `third_party/arduino/DebugLog` | **DebugLog** | hideakitai | MIT |
+| `third_party/arduino/microStore` | **microStore** | Chad Attermann | Apache-2.0 |
+| `ports/twatchultra/components/micro-flac` | **micro-flac** 0.3.0 — FLAC codec | Kevin Ahrendt | Apache-2.0 |
+| `ports/twatchultra/managed_components/wolfssl__wolfssl` | **wolfSSL / wolfCrypt** | wolfSSL Inc. | GPLv3-or-later, or commercial |
+| `third_party/tdsh/third_party/wolfssh` | **wolfSSH** — SSH/SFTP server | wolfSSL Inc. | GPLv3-or-later, or commercial |
+| `third_party/tdsh/third_party/micropython` | **MicroPython** (`py` command) | Damien P. George and contributors | MIT |
+| `ports/twatchultra/components/nofrendo` | **nofrendo** — NES emulator (slot B) | retro-go fork of the original | GPL-2.0 (see note) |
+| `ports/twatchultra/components/gnuboy` | **gnuboy** — Game Boy emulator (slot B) | laguna; retro-go fork | GPL-2.0 (see note) |
+| `ports/twatchultra/components/pokemini` | **PokeMini** — Pokémon Mini emulator (slot B) | JustBurn | GPL-3.0-or-later |
+
+Each vendored tree keeps its own `LICENSE` / `COPYING` file. Where a vendored
+copy carries a local patch, the patch is noted below.
+
+## Local modifications to vendored code
+
+These are the only edits made to third-party sources, kept minimal so the trees
+stay updatable from upstream.
+
+- **MsgPack 0.4.2** — `Packer::packRawBytes` (both overloads) and
+  `Unpacker::indices` made public. microLXMF uses both, and 0.4.2 keeps them
+  private. Upstream's CI only builds that path for native targets, so the
+  Arduino/ESP32 path fails against a stock copy.
+- **microReticulum** — no source change. The UDP interface is compiled with
+  `ARDUINO` undefined so it takes its POSIX socket path, and the Arduino
+  identifiers it still needs are supplied by
+  `ports/twatchultra/components/rns/shim/arduino_shim.h` rather than by editing
+  the library.
+- **gnuboy, nofrendo, micro-flac** — vendored unmodified.
+
+## The Reticulum protocol
+
+Reticulum is created by **Mark Qvist** and the Python reference implementation
+(<https://github.com/markqvist/Reticulum>) is **MIT**-licensed. microReticulum
+(Apache-2.0) and microLXMF (GPL-3.0-only) are independent ports by Chad
+Attermann. Where this project needs to understand wire behaviour, the MIT Python
+reference is the normative source.
+
+## Design references, not code
+
+**Leviculum** (<https://codeberg.org/Lew_Palm/Leviculum>, AGPL-3.0-or-later) is an
+independent Rust implementation of Reticulum, and a useful reference for how the
+protocol behaves — particularly for the `Channel` subsystem that microReticulum
+declares but does not implement. **No Leviculum code is copied into this
+repository.** AGPL-3.0 is not compatible with combining into this tree's
+GPL-3.0 firmware, and its network clause would reach further than this project
+intends. Its behaviour may inform a port written from the MIT Python reference;
+its expression may not.
+
+## Fonts
+
+- `apps/pyui_font.c` uses glyphs of **Uni2-VGA16** by Dmitry Bolkhovityanov (MIT).
+- `ports/crowpanel7` uses **Terminus Font** by Dimitar Toshkov Zhekov
+  (SIL Open Font License 1.1), in `ports/crowpanel7/main/OFL-Terminus.txt`.
+
+## Open licence question — slot B
+
+`gnuboy` and `nofrendo` ship a stock GPL-2.0 `COPYING` with no per-file grant and
+no statement of "or any later version" in their sources or READMEs. Read
+strictly, that is **GPL-2.0-only**, which cannot be combined into a GPL-3.0 work.
+Slot B links them alongside microLXMF (GPL-3.0-only), so that image's licence
+position is unresolved rather than settled.
+
+This is pre-existing, not introduced by the move to GPL-3.0, and it is recorded
+here rather than glossed over. Resolving it needs one of: confirmation from
+upstream that the grant is GPL-2.0-or-later, a replacement core under a
+compatible licence, or slot B distributed separately under terms that satisfy
+both. Until one of those happens, treat the slot B image as unresolved.

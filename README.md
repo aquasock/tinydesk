@@ -169,20 +169,26 @@ without a rebuild. See
 
 | Repository | What it is | Licence |
 | --- | --- | --- |
-| **tinydesk** (this one) | the desktop, apps, ports and tools | MIT |
+| **tinydesk** (this one) | the desktop, apps, ports and tools | **GPL-3.0**, from an MIT upstream (see [`THIRD-PARTY.md`](THIRD-PARTY.md)) |
 | [**tinydesk-shell**](https://github.com/tinydesk-project/tinydesk-shell) | TinyDesk Shell (`tdsh`): the shell, its ESP-IDF services and host port; included here as the submodule `third_party/tdsh` | MIT, with third-party parts under their own licences |
 | [**micro-flac**](https://github.com/esphome-libs/micro-flac) | FLAC decoder and encoder for ESP32, with Xtensa assembly and PSRAM allocation; vendored in `ports/twatchultra/components/micro-flac` (v0.3.0) | Apache-2.0, plus its `micro-ogg-demuxer` submodule (MIT) |
 
 ## Licence
 
-TinyDesk is released under the [MIT licence](LICENSE).
+This fork is released under the [GNU General Public License, version 3](LICENSE),
+because it links **microLXMF** (GPL-3.0-only, through the `rns` and `lxm`
+components) and **wolfSSL / wolfSSH** (GPLv3-or-later, for the SSH/SFTP server).
+A work that links those has to be distributed under the GPL as a whole, so this
+licence states what the build already required rather than imposing anything new.
 
-The firmware images also contain third-party code under its own licence,
-notably **wolfSSH and wolfSSL (GPLv3)** for the SSH/SFTP server. Firmware
-built with them, including the prebuilt releases, is therefore distributed
-under the terms of the GPLv3 as a whole. The source code in this repository
-stays MIT. See [`third_party/tdsh/THIRD_PARTY_LICENSES.md`](third_party/tdsh/THIRD_PARTY_LICENSES.md)
-for the list. The `py` command is [MicroPython](third_party/tdsh/third_party/micropython/README.md)
+Upstream TinyDesk is **MIT**, and its notice travels with the code it covers:
+it is preserved verbatim in [`LICENSE-MIT`](LICENSE-MIT).
+
+Every third-party tree, its author and its licence is listed in
+[`THIRD-PARTY.md`](THIRD-PARTY.md), including the two vendor patches this tree
+carries (MsgPack's `packRawBytes` visibility, and microReticulum built without
+`ARDUINO` through a shim rather than by editing the library).
+The `py` command is [MicroPython](third_party/tdsh/third_party/micropython/README.md)
 (MIT; its SHA-256 code from `lib/crypto-algorithms` is public domain), which
 comes with TinyDesk Shell (`third_party/tdsh/third_party/micropython`, its
 port in `third_party/tdsh/python`); TinyDesk adds its own modules in
