@@ -18,4 +18,4 @@
 # leaving the loader to catch it on the board.
 inst=0x42b40000
 data=0x3cd40000
-app=3477072
+app=3534160

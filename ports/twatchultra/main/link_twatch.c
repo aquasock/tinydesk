@@ -745,27 +745,53 @@ bool link_init(void)
              display_cols(), display_rows(), s_touch ? ", touch" : "");
     ESP_LOGI(TAG, "%s", s_platform);
 
-    /* Reticulum over WiFi is OPT-IN, and the default is off.
+    /* THE RETICULUM NODE IS NOT STARTED HERE, and that is deliberate.
      *
-     * It was started unconditionally for one build and the watch would not stay
-     * reachable: telnet answered intermittently and the shell never came up, so
-     * the node was taking the board down with it. Until that is understood, a
-     * node that runs on request cannot stop the watch being a watch.
+     * This function runs BEFORE the shell task exists, and entry 29 measured
+     * what that costs: with Reticulum up there are 19,371 bytes of internal RAM
+     * free in a 11,264-byte largest block, and the shell's own task stack is a
+     * contiguous 20,480 bytes -- so it cannot be allocated, and the watch comes
+     * up with a painted desktop, no Terminal and a telnet that times out.
      *
-     * `board set rns.autostart 1` and a reboot turns it back on. The `rns`
-     * command is registered either way, so the node can be started and stopped
-     * from a Terminal without touching the boot path. */
-    if (tdsh_board_bool("rns.autostart", false))
-    {
-        if (!reti_start())
-            ESP_LOGW(TAG, "rns node did not start");
-    }
-    else
-    {
-        ESP_LOGI(TAG, "rns node not started (rns.autostart is off)");
-    }
+     * The start happens in board_shell_task_ready(), below, which the shell
+     * bridge calls the moment its task has been created. */
 
     return true;
+}
+
+/*
+ * CALLED BY THE SHELL BRIDGE the moment its task exists
+ * (ports/esp_idf/app/tdsh_bridge_esp.c:224). Overriding the weak no-op there is
+ * what makes this the right place to start anything that needs internal RAM:
+ * the shell's own 20,480-byte stack has already been taken, so what is left is
+ * genuinely available rather than merely not yet spent.
+ *
+ * TOL-009 WARNING: the weak definition lives in an object the link already
+ * includes, so it satisfies every reference on its own and this strong
+ * definition is never fetched from the archive unless the linker is told to
+ * force it out. CMakeLists.txt carries
+ * `-Wl,--undefined=board_shell_task_ready`, and `nm` must show `T` for this
+ * symbol -- `W` means the override silently did not link.
+ */
+void board_shell_task_ready(void)
+{
+    /* The port has more than one consumer of this moment, so it is dispatched
+     * here rather than owned by whichever needed it first. */
+    usbhost_mark_shell_ready();
+    reti_note_boot_pool("shell task ready");
+
+    if (!tdsh_board_bool("rns.autostart", true))
+    {
+        ESP_LOGI(TAG, "rns node not started (rns.autostart is off)");
+        return;
+    }
+
+    ESP_LOGI(TAG, "rns: internal free=%u largest=%u at shell-ready",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
+    if (!reti_start())
+        ESP_LOGW(TAG, "rns node did not start");
 }
 
 int link_read(uint8_t *buf, int cap)

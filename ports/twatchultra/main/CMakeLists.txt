@@ -145,7 +145,18 @@ if(TD_IS_SLOTB)
     target_link_options(${COMPONENT_LIB} PUBLIC "-Wl,--undefined=slotb_force_link")
 endif()
 
-# Its own update feed: this image draws to a QSPI AMOLED, and the esp32s3
+#
+# FORCE THE SHELL-READY OVERRIDE OUT OF THE ARCHIVE (TOL-009).
+#
+# board_shell_task_ready() is a WEAK no-op in ports/esp_idf/app/tdsh_bridge_esp.c,
+# which the link already includes. A weak definition in an included object
+# satisfies every reference by itself, so libmain.a's strong version in
+# link_twatch.c is never fetched -- the Reticulum node would silently not start
+# and nothing would say so. This flag makes the linker pull that member in; `nm`
+# showing `T` rather than `W` for the symbol is what proves it arrived.
+target_link_options(${COMPONENT_LIB} PUBLIC "-Wl,--undefined=board_shell_task_ready")
+
+# Its own update feed: this image draws on a QSPI AMOLED, and the esp32s3
 # image would replace it with one that talks to a UART.
 target_compile_definitions(${COMPONENT_LIB} PRIVATE TD_UPDATE_BOARD="twatchultra")
 

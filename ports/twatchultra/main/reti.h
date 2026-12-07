@@ -31,6 +31,10 @@ extern "C" {
  * by a loop() call and must not be starved by a window drag. */
 bool reti_start(void);
 
+/* Append the internal-pool figures to /fs/rns.log, for a caller in the boot path
+ * that has no business knowing how that log works. */
+void reti_note_boot_pool(const char *where);
+
 /* True once the node is started and its interface is up. */
 bool reti_up(void);
 

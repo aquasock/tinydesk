@@ -106,11 +106,18 @@ static const char *TAG = "reti";
 #define RETI_ANNOUNCE_MAX_S 10800u   /* 3 h */
 
 /* Internal RAM: see the header comment. MEASURED at 3,408 bytes used of the
- * 24,576 this started as, so it is cut to 16,384 -- 12,976 bytes of headroom
- * over the high-water mark, well past the port's 2,048-byte rule, and 8 KB
- * returned to the internal pool that the desktop's own shell stack competes
- * for. `rns` still reports the figure, so the next cut is evidence too. */
-#define RETI_TASK_STACK 16384
+ * 24,576 this started as, then cut to 16,384, then to 12,288 -- still 8,880
+ * bytes of headroom over the high-water mark and well past the port's
+ * 2,048-byte rule for a task that runs arbitrary code.
+ *
+ * WHY THE SECOND CUT. This node is now started from board_shell_task_ready(),
+ * which runs immediately after the shell's own 20,480-byte stack was taken. The
+ * largest free internal block measured at that point was 15,360 bytes, and an
+ * allocation needs ONE contiguous block -- so a 16,384-byte stack could fail to
+ * allocate even though the free count looked sufficient. 12,288 sits under that
+ * observed ceiling, and `rns` still reports the high-water mark, so the next cut
+ * (or a correction upward) is evidence too. */
+#define RETI_TASK_STACK 12288
 
 /* 50 ms, the same tick the Nano port uses: Reticulum::loop() is cheap, and the
  * interface's own polling wants to run often enough that a path request is not
@@ -850,6 +857,15 @@ static void reti_task(void *arg)
 }
 
 /* ---------------------------------------------------------------- C API */
+
+/* Called from the port's board_shell_task_ready(). It exists so the boot log
+ * records the internal pool at the moment the shell's stack has just been taken
+ * -- the number that decides whether the node task can be created at all, and
+ * the one whose absence made entry 28 misread the failure. */
+void reti_note_boot_pool(const char *where)
+{
+    reti_note_heap(where);
+}
 
 bool reti_start(void)
 {

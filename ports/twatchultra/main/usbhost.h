@@ -21,10 +21,13 @@ bool usbhost_installed(void);
  * has to be taken first (reference USB-005). */
 void usbhost_boot(void);
 
-/* True once the TinyDesk Shell's task exists (board_shell_task_ready(), called
- * by the shell bridge after xTaskCreate). The USB audio worker waits on this
- * before its first open, so the open cannot contend with the shell's 24 KB
- * stack allocation. */
+/* True once the TinyDesk Shell's task exists. The USB audio worker waits on this
+ * before its first open, so the open cannot contend with the shell's stack
+ * allocation. */
 bool usbhost_shell_ready(void);
+
+/* Called from the port's board_shell_task_ready() (link_twatch.c), which the
+ * shell bridge invokes after xTaskCreate returns. */
+void usbhost_mark_shell_ready(void);
 
 #endif

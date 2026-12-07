@@ -180,7 +180,12 @@ void board_shell_task_prepare(void)
  */
 static volatile bool s_shell_ready;
 
-void board_shell_task_ready(void)
+/* NOT the hook itself any more. board_shell_task_ready() is a PORT-WIDE event
+ * and only one strong definition can exist, so it lives in link_twatch.c and
+ * calls this. This function used to BE the hook, which meant the Reticulum node
+ * could not use it without a duplicate-symbol error -- and the shell-ready
+ * moment is exactly where the node has to start. */
+void usbhost_mark_shell_ready(void)
 {
     s_shell_ready = true;
 }
