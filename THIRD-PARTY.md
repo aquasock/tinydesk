@@ -46,6 +46,20 @@ stay updatable from upstream.
   `Unpacker::indices` made public. microLXMF uses both, and 0.4.2 keeps them
   private. Upstream's CI only builds that path for native targets, so the
   Arduino/ESP32 path fails against a stock copy.
+- **microReticulum — single-task re-entrancy and deferred channel retries.**
+  Two changes that only matter because this port runs Reticulum on one FreeRTOS
+  task and dispatches receipt timeouts synchronously, where the MIT reference
+  runs jobs on one thread and dispatches timeouts on another. **Files added**:
+  `DiagStages.h`, RAM-only landmark counters read through the port's `rns`
+  command, because a wedged node task writes nothing to any log. **Files
+  modified**: `Transport.{h,cpp}` (`_jobs_depth`, so `outbound()`/`inbound()`
+  cannot wait for a `_jobs_running` flag that its own caller holds — that
+  self-deadlock was measured at 33,808 spins), `Channel.{h,cpp}`
+  (`service_retries()`; a timeout is recorded and serviced from the owner's
+  loop instead of resending inside `Transport::jobs()`, which kept the receipt
+  cull loop above its cap indefinitely), plus the stage marks in
+  `Reticulum.cpp` and `Packet.cpp`. See core-log entry 47.
+
 - **TinyDesk Shell (`third_party/tdsh`) — SSH/SFTP compiled out, this port
   only.** The T-Watch Ultra retired its SSH server on 2026-12-07 (core-log
   entry 40): wolfSSH's server task needs one contiguous 18,432-byte internal

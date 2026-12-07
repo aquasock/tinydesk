@@ -1,3 +1,11 @@
+#include "DiagStages.h"
+
+/* T-Watch Ultra port diagnostics (core-log entry 47): where _timed_out is. */
+volatile uint32_t g_ch_stage = 0;
+volatile uint32_t g_ch_delivered = 0;
+volatile uint32_t g_ch_resends = 0;
+volatile uint32_t g_ch_teardowns = 0;
+
 /*
  * Channel.cpp - the Channel layer for microReticulum. See Channel.h.
  *
@@ -9,6 +17,7 @@
  */
 
 #include "Channel.h"
+#include "DiagStages.h"
 #include "Packet.h"
 #include "Log.h"
 
@@ -366,7 +375,51 @@ void Channel::_delivered(const std::shared_ptr<Object>& obj, uint32_t envelope_i
 	}
 }
 
+/*
+ * A TIMEOUT IS RECORDED HERE AND SERVICED LATER, ON THE NODE LOOP.
+ *
+ * The reference dispatches this callback on a daemon thread, so the resend it
+ * performs runs outside Transport::jobs(). This port has no thread runtime and
+ * dispatches synchronously -- from inside jobs(), because receipts are swept in
+ * the same function that sets Transport::_jobs_running. Doing the resend here
+ * has two consequences that both wedge the board:
+ *
+ *   - Transport::outbound() waits for _jobs_running, which only this call's own
+ *     caller can clear. That deadlock was measured at 33,808 spins (core-log
+ *     entry 47) and is fixed by the re-entrancy guard in outbound().
+ *   - even with that guard, resending inside the sweep creates a fresh receipt
+ *     while Transport is culling receipts down to its cap, so the cull loop
+ *     never reaches a size it is satisfied with. Measured: 588 iterations and
+ *     still climbing.
+ *
+ * So the callback only notes which envelope timed out; the port calls
+ * service_retries() from its own loop, where no Transport job is running, and
+ * the work happens there. That is what the reference's thread boundary buys.
+ */
 void Channel::_timed_out(const std::shared_ptr<Object>& obj, uint32_t envelope_id) {
+	if (!obj || !obj->_outlet) return;
+	if (obj->_retry_pending.size() < 64) {
+		obj->_retry_pending.push_back(envelope_id);
+	}
+}
+
+void Channel::service_retries() {
+	if (!_object || !_object->_outlet) return;
+	if (_object->_servicing) return;
+	_object->_servicing = true;
+
+	std::vector<uint32_t> pending;
+	pending.swap(_object->_retry_pending);
+	for (uint32_t id : pending) {
+		if (!_object || !_object->_outlet) break;
+		_do_timeout(_object, id);
+	}
+
+	_object->_servicing = false;
+}
+
+void Channel::_do_timeout(const std::shared_ptr<Object>& obj, uint32_t envelope_id) {
+	g_ch_stage = 1;
 	if (!obj || !obj->_outlet) return;
 
 	auto found = std::find_if(obj->_tx_ring.begin(), obj->_tx_ring.end(),
@@ -379,10 +432,13 @@ void Channel::_timed_out(const std::shared_ptr<Object>& obj, uint32_t envelope_i
 	auto envelope = *found;
 	if (!envelope->_packet) return;
 
+	g_ch_stage = 2;
 	if (obj->_outlet->get_packet_state(*envelope->_packet) ==
 	    Type::PacketReceipt::DELIVERED) {
 		/* Proof arrived after the timeout was armed. */
+		g_ch_delivered += 1;
 		_delivered(obj, envelope_id);
+		g_ch_stage = 3;
 		return;
 	}
 
@@ -395,6 +451,7 @@ void Channel::_timed_out(const std::shared_ptr<Object>& obj, uint32_t envelope_i
 		 * that crashed the board in this function. The shared Object keeps
 		 * the outlet pointer valid across the shutdown call.
 		 */
+		g_ch_teardowns += 1;
 		ChannelOutlet* outlet = obj->_outlet;
 		obj->_tx_ring.clear();
 		obj->_rx_ring.clear();
@@ -414,10 +471,14 @@ void Channel::_timed_out(const std::shared_ptr<Object>& obj, uint32_t envelope_i
 		}
 	}
 
+	g_ch_stage = 4;
+	g_ch_resends += 1;
 	if (!obj->_outlet->resend(*envelope->_packet)) {
 		ERROR("Failed to resend packet");
+		g_ch_stage = 5;
 		return;
 	}
+	g_ch_stage = 6;
 
 	obj->_outlet->set_delivered_callback(*envelope->_packet,
 		[obj, envelope_id]() { _delivered(obj, envelope_id); });
@@ -426,12 +487,15 @@ void Channel::_timed_out(const std::shared_ptr<Object>& obj, uint32_t envelope_i
 		[obj, envelope_id]() { _timed_out(obj, envelope_id); },
 		_get_packet_timeout_time(obj, envelope->_tries));
 
+	g_ch_stage = 7;
 	_update_packet_timeouts(obj);
+	g_ch_stage = 8;
 
 	if (obj->_outlet->get_packet_state(*envelope->_packet) ==
 	    Type::PacketReceipt::DELIVERED) {
 		_delivered(obj, envelope_id);
 	}
+	g_ch_stage = 9;
 }
 
 

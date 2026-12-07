@@ -80,6 +80,26 @@
 extern "C" int tdsh_interactive_readline(tdsh_session_t *session, const char *prompt,
                                          char *buf, size_t capacity);
 
+/* Landmarks written by the Reticulum library itself; see the vendored
+ * DiagStages.h. Read here so a wedged loop can name its own position. */
+extern "C" {
+extern volatile uint32_t g_rns_stage;
+extern volatile uint32_t g_rns_receipts_stage;
+extern volatile uint32_t g_rns_cull_iterations;
+extern volatile uint32_t g_rns_receipts_size;
+extern volatile uint32_t g_ch_stage;
+extern volatile uint32_t g_ch_delivered;
+extern volatile uint32_t g_ch_resends;
+extern volatile uint32_t g_ch_teardowns;
+extern volatile uint32_t g_pkt_stage;
+extern volatile uint32_t g_out_stage;
+extern volatile uint32_t g_out_jobs_wait;
+extern volatile uint32_t g_jobs_entered;
+extern volatile uint32_t g_jobs_exited;
+extern volatile uint32_t g_jobs_threw;
+extern volatile uint32_t g_out_reentrant;
+}
+
 /* Defined beside the ESP_LOG hook in ports/esp_idf/app/main.c: suppresses the
  * stdout forward while a captured command is running, so log lines do not end
  * up inside the output sent to a peer. */
@@ -167,6 +187,23 @@ static char s_fail[96];
 static char s_hash_hex[33];      /* identity hash */
 static char s_dest_hex[33];      /* the ANNOUNCED destination hash -- the address */
 static volatile bool s_announce_req;
+
+/*
+ * WHERE THE NODE TASK IS, IN RAM, SO A WEDGED LOOP CAN NAME ITSELF.
+ *
+ * The board can hang with the node task stuck while the shell task keeps
+ * answering, and a hung task writes no log line -- which is why two earlier
+ * cycles could only say "it stopped". These counters are plain variables: the
+ * shell reads them through `rns` even when the node task has stopped moving,
+ * and they cost no flash writes.
+ *
+ * s_loop_stage is set as the tick passes each landmark below. If it is frozen
+ * at 1 the task is inside Reticulum::loop(); at 3 it is in LXMF; at 5 in
+ * rnshd_poll(); at 6 it never came back from the delay.
+ */
+static volatile uint32_t s_loop_stage;
+static volatile uint32_t s_loop_ticks;
+static volatile uint32_t s_poll_stage;
 static volatile bool s_stop_req;
 /* Distinct peers, by destination hash. A fixed table rather than a container:
  * the announce handler runs on the node task and a bounded table means a busy
@@ -1292,6 +1329,7 @@ static void reti_task(void *arg)
          * announces stop being sent and links stop being answered. The last
          * note written before the silence is where it stopped.
          */
+        s_loop_stage = 1;
         {
             const int64_t loop_t0 = esp_timer_get_time();
             s_reticulum.loop();
@@ -1301,6 +1339,8 @@ static void reti_task(void *arg)
                 reti_note("loop took %lld ms", (long long)(loop_dt / 1000));
             }
         }
+
+        s_loop_stage = 2;
 
         /* The router does its own work: decrypting inbound, proving delivery,
          * retrying outbound. It has to be called or messages sit in the store
@@ -1340,12 +1380,20 @@ static void reti_task(void *arg)
             ESP_LOGI(TAG, "re-announced (next in %us)", (unsigned)next_announce_s);
         }
 
+        s_loop_stage = 3;
+
         /* Deferred out of the receive paths: a command is run here, on the
          * node task's own tick with the full stack, so sending replies never
          * happens inside Channel's receive and a shell command is never run
          * under Reticulum's own frames. */
+        s_poll_stage = 1;
         lxm_poll();
+        s_poll_stage = 2;
 
+        s_loop_stage = 4;
+        /* Channel retries that timed out are performed here, on the node loop,
+         * never inside Reticulum's own jobs -- see Channel::service_retries(). */
+        rnshd_service();
         {
             const int64_t poll_t0 = esp_timer_get_time();
             rnshd_poll();
@@ -1356,7 +1404,9 @@ static void reti_task(void *arg)
             }
         }
 
+        s_loop_stage = 5;
         vTaskDelay(pdMS_TO_TICKS(RETI_TICK_MS));
+        s_loop_ticks += 1;
         ticks++;
     }
 
@@ -1535,6 +1585,21 @@ static int cmd_rns(tdsh_session_t *session, int argc, char **argv)
                (unsigned)s_udp.txbytes(),
                (unsigned)s_udp.rxbytes());
     }
+    /* Where the node task is, for a wedge that writes nothing to the log. */
+    printf("where  stage %u, ticks %u, poll %u\n",
+           (unsigned)s_loop_stage, (unsigned)s_loop_ticks, (unsigned)s_poll_stage);
+    printf("rns    stage %u, receipts %u (was %u), culls %u\n",
+           (unsigned)g_rns_stage, (unsigned)g_rns_receipts_stage,
+           (unsigned)g_rns_receipts_size, (unsigned)g_rns_cull_iterations);
+    printf("chan   stage %u, deliv %u, resend %u, teardown %u\n",
+           (unsigned)g_ch_stage, (unsigned)g_ch_delivered,
+           (unsigned)g_ch_resends, (unsigned)g_ch_teardowns);
+    printf("pkt    stage %u, out %u (jobwait %u)\n",
+           (unsigned)g_pkt_stage, (unsigned)g_out_stage,
+           (unsigned)g_out_jobs_wait);
+    printf("jobs   entered %u, exited %u, threw %u, reent %u\n",
+           (unsigned)g_jobs_entered, (unsigned)g_jobs_exited,
+           (unsigned)g_jobs_threw, (unsigned)g_out_reentrant);
     printf("stack  %u bytes free (of %u)\n", reti_stack_free(), (unsigned)RETI_TASK_STACK);
     printf("heap   internal %u, psram %u\n",
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),

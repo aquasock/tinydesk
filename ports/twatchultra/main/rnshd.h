@@ -38,6 +38,13 @@ void rnshd_announce(void);
  * data never happens inside Channel's own receive path. */
 void rnshd_poll(void);
 
+/*
+ * Perform channel retries that timed out. Called from the node loop, not from
+ * a Reticulum callback -- see the vendored Channel::service_retries() for why
+ * the two cannot be the same place.
+ */
+void rnshd_service(void);
+
 /* The rnsh destination hash as hex, or "" before init. */
 const char* rnshd_hash_hex(void);
 

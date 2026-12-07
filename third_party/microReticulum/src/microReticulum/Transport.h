@@ -623,6 +623,9 @@ namespace RNS {
 		static double _start_time;
 		static bool _jobs_locked;
 		static bool _jobs_running;
+		/* Non-zero exactly while this call stack is inside jobs(); the guards in
+		 * outbound()/inbound() use it so a same-task re-entry cannot deadlock. */
+		static int _jobs_depth;
 		static float _job_interval;
 		static double _jobs_last_run;
 		static double _links_last_checked;

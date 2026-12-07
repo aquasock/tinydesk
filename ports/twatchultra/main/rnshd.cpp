@@ -584,6 +584,12 @@ void rnshd_announce(void) {
 	s_dest.announce();
 }
 
+void rnshd_service(void)
+{
+	if (!s_channel) return;
+	s_channel.service_retries();
+}
+
 void rnshd_poll(void) {
 	if (!s_pending) return;
 	s_pending = false;

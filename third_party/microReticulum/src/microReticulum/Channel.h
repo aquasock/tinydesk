@@ -224,6 +224,14 @@ public:
 	/* Sequence, transmit and track one message. nullptr on failure. */
 	std::shared_ptr<Envelope> send(std::shared_ptr<MessageBase> message);
 
+	/*
+	 * Perform any retries that timed out. Call this from the owner's own loop,
+	 * never from inside a Reticulum callback: the reference does this work on a
+	 * daemon thread and this port has none, so the deferral is explicit. See
+	 * _timed_out() for the two failure modes that make it necessary.
+	 */
+	void service_retries();
+
 	uint16_t mdu() const;
 	bool is_ready_to_send() const;
 
@@ -242,6 +250,7 @@ private:
 	 * in RNS::Channel::_timed_out on the first teardown-with-retry.
 	 */
 	static void _delivered(const std::shared_ptr<Object>& obj, uint32_t envelope_id);
+	static void _do_timeout(const std::shared_ptr<Object>& obj, uint32_t envelope_id);
 	static void _timed_out(const std::shared_ptr<Object>& obj, uint32_t envelope_id);
 	static double _get_packet_timeout_time(const std::shared_ptr<Object>& obj, int tries);
 	static void _update_packet_timeouts(const std::shared_ptr<Object>& obj);
@@ -257,6 +266,9 @@ private:
 		ChannelOutlet* _outlet = nullptr;
 		std::deque<std::shared_ptr<Envelope>> _tx_ring;
 		std::deque<std::shared_ptr<Envelope>> _rx_ring;
+		/* Envelope ids whose timeout fired, waiting for service_retries(). */
+		std::vector<uint32_t> _retry_pending;
+		bool _servicing = false;
 		std::vector<std::function<bool(std::shared_ptr<MessageBase>)>> _message_callbacks;
 		std::map<uint16_t, std::function<std::shared_ptr<MessageBase>()>> _message_factories;
 		uint16_t _next_sequence = 0;

@@ -1,3 +1,7 @@
+#include "DiagStages.h"
+
+volatile uint32_t g_pkt_stage = 0;
+
 /*
  * Copyright (c) 2023 Chad Attermann
  *
@@ -13,6 +17,7 @@
  */
 
 #include "Packet.h"
+#include "DiagStages.h"
 
 #include "Reticulum.h"
 #include "Transport.h"
@@ -525,6 +530,7 @@ Re-sends the packet.
 :returns: A :ref:`RNS.PacketReceipt<api-packetreceipt>` instance if *create_receipt* was set to *True* when the packet was instantiated, if not returns *None*. If the packet could not be sent *False* is returned.
 */
 bool Packet::resend() {
+	g_pkt_stage = 1;
 	assert(_object);
 	TRACE("Packet::resend: re-sending packet...");
 	if (!_object->_sent) {
@@ -533,8 +539,10 @@ bool Packet::resend() {
 	// Re-pack the packet to obtain new ciphertext for
 	// encrypted destinations
 	pack();
+	g_pkt_stage = 2;
 
 	if (Transport::outbound(*this)) {
+		g_pkt_stage = 3;
 		TRACE("Packet::resend: successfully sent packet!!!");
 		//z return self.receipt
 		// MOCK

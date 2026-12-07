@@ -1,3 +1,7 @@
+#include "DiagStages.h"
+
+volatile uint32_t g_rns_stage = 0;
+
 /*
  * Copyright (c) 2023 Chad Attermann
  *
@@ -13,6 +17,7 @@
  */
 
 #include "Reticulum.h"
+#include "DiagStages.h"
 
 #include "Transport.h"
 #include "Log.h"
@@ -229,25 +234,30 @@ void Reticulum::loop() {
 		if (!_object->_is_connected_to_shared_instance) {
 
 			// Perform Reticulum housekeeping
+			g_rns_stage = 1;
 			if (OS::time() > (_object->_jobs_last_run + JOB_INTERVAL)) {
 				jobs();
 			}
 
 			// Perform Interface processing
+			g_rns_stage = 2;
 			for (auto& interface : Transport::get_interfaces()) {
 				const_cast<Interface&>(interface).loop();
 			}
 
 			// Perform Filesystem processing
+			g_rns_stage = 3;
 			microStore::FileSystem& filesystem = OS::get_filesystem();
 			if (filesystem) {
 				filesystem.loop();
 			}
 
 			// Perform Transport processing
+			g_rns_stage = 4;
 			RNS::Transport::loop();
 		}
 
+		g_rns_stage = 5;
 		// Perform random number gnerator housekeeping
 		RNG.loop();
     }

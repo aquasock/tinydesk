@@ -1,3 +1,15 @@
+#include "DiagStages.h"
+
+volatile uint32_t g_rns_receipts_stage = 0;
+volatile uint32_t g_rns_cull_iterations = 0;
+volatile uint32_t g_rns_receipts_size = 0;
+volatile uint32_t g_out_stage = 0;
+volatile uint32_t g_out_jobs_wait = 0;
+volatile uint32_t g_jobs_entered = 0;
+volatile uint32_t g_jobs_exited = 0;
+volatile uint32_t g_jobs_threw = 0;
+volatile uint32_t g_out_reentrant = 0;
+
 /*
  * Copyright (c) 2023 Chad Attermann
  *
@@ -13,6 +25,7 @@
  */
 
 #include "Transport.h"
+#include "DiagStages.h"
 
 #include "Reticulum.h"
 #include "Destination.h"
@@ -145,6 +158,8 @@ using namespace RNS::Persistence;
 /*static*/ double Transport::_start_time				= 0.0;
 /*static*/ bool Transport::_jobs_locked					= false;
 /*static*/ bool Transport::_jobs_running				= false;
+/* How deep we are inside jobs(). See the guard in outbound()/inbound(). */
+/*static*/ int  Transport::_jobs_depth					= 0;
 /*static*/ float Transport::_job_interval				= 0.250;
 /*static*/ double Transport::_jobs_last_run				= 0.0;
 /*static*/ double Transport::_links_last_checked		= 0.0;
@@ -493,7 +508,9 @@ DestinationEntry empty_destination_entry;
 	std::vector<Packet> outgoing;
 	std::map<Bytes, Interface> path_requests;	// destination_hash -> blocked_interface ({NONE} = no interface to avoid)
 	int count;
+	g_jobs_entered += 1;
 	_jobs_running = true;
+	_jobs_depth += 1;
 
 	try {
 		if (!_jobs_locked) {
@@ -557,7 +574,11 @@ DestinationEntry empty_destination_entry;
 
 			// Process receipts list for timed-out packets
 			if (OS::time() > (_receipts_last_checked + _receipts_check_interval)) {
+				g_rns_receipts_stage = 1;
+				g_rns_receipts_size = (uint32_t)_receipts.size();
 				while (_receipts.size() > Type::Transport::MAX_RECEIPTS) {
+					g_rns_receipts_stage = 2;
+					g_rns_cull_iterations += 1;
 					//p culled_receipt = Transport.receipts.pop(0)
 					PacketReceipt culled_receipt = _receipts.front();
 					_receipts.pop_front();
@@ -565,6 +586,7 @@ DestinationEntry empty_destination_entry;
 					culled_receipt.check_timeout();
 				}
 
+				g_rns_receipts_stage = 3;
 				std::list<PacketReceipt> cull_receipts;
 				for (auto& receipt : _receipts) {
 					receipt.check_timeout();
@@ -575,10 +597,12 @@ DestinationEntry empty_destination_entry;
 					}
 				}
 				// CBA since modifying of collection while iterating is forbidden
+				g_rns_receipts_stage = 4;
 				for (auto& receipt : cull_receipts) {
 					_receipts.remove(receipt);
 				}
 
+				g_rns_receipts_stage = 5;
 				_receipts_last_checked = OS::time();
 			}
 
@@ -1036,11 +1060,14 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 		}
 	}
 	catch (const std::exception& e) {
+		g_jobs_threw += 1;
 		ERROR("An exception occurred while running Transport jobs.");
 		ERRORF("The contained exception was: %s", e.what());
 	}
 
+	_jobs_depth -= 1;
 	_jobs_running = false;
+	g_jobs_exited += 1;
 
 	// CBA send announce retransmission packets
 	for (auto& packet : outgoing) {
@@ -1167,11 +1194,35 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 	else TRACE("Transport::outbound: packet transport=n/a");
 	TRACEF("Transport::outbound: packet hash=%s", packet.packet_hash().toHex().c_str());
 
-	if (_jobs_running) DEBUG("Transport::outbound: jobs still running!");
-	while (_jobs_running) {
-		//TRACE("Transport::outbound: sleeping...");
-		OS::sleep(0.0005);
+	g_out_stage = 1;
+	/*
+	 * RE-ENTRY FROM INSIDE jobs() MUST NOT WAIT FOR jobs() TO FINISH.
+	 *
+	 * The reference waits here because its receipt timeouts are dispatched from
+	 * another thread, so a job really can be running concurrently. This port
+	 * runs Reticulum on ONE task and dispatches receipt timeouts synchronously,
+	 * from inside jobs() itself -- receipts are swept in the same function that
+	 * sets the flag. A channel timeout therefore resends the packet here, from
+	 * within the sweep, and the wait below would spin for a flag that only its
+	 * own suspended caller can clear. Measured on this board: 33,808 iterations
+	 * of this loop, with the node task frozen and the shell still answering
+	 * (core-log entry 47).
+	 *
+	 * _jobs_depth is non-zero exactly when the current call stack is inside
+	 * jobs(), so skipping the wait then is both correct and the only way out.
+	 */
+	if (_jobs_running && _jobs_depth > 0) {
+		g_out_reentrant += 1;
 	}
+	else {
+		if (_jobs_running) DEBUG("Transport::outbound: jobs still running!");
+		while (_jobs_running) {
+			//TRACE("Transport::outbound: sleeping...");
+			g_out_jobs_wait += 1;
+			OS::sleep(0.0005);
+		}
+	}
+	g_out_stage = 2;
 	_jobs_locked = true;
 
 	bool sent = false;
@@ -1482,7 +1533,9 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 					// thread.daemon = True
 					// thread.start()
 
+					g_out_stage = 3;
 					sent = transmit(interface, packet.raw());
+					g_out_stage = 4;
 
 					// Per-interface stat hooks. Matches Python Transport.py:1323-1324.
 					if (sent) {
@@ -1501,6 +1554,7 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 		}
 	}
 
+	g_out_stage = 5;
 	if (sent) {
 		packet.sent(true);
 		packet.sent_at(OS::time());
@@ -1774,10 +1828,14 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 	}
 */
 
-	if (_jobs_running) DEBUG("Transport::inbound: jobs still running!");
-	while (_jobs_running) {
-		TRACE("Transport::inbound: sleeping...");
-		OS::sleep(0.0005);
+	/* Same reasoning as outbound() above: a re-entry from inside jobs() on this
+	 * single task must not wait for the flag its own caller holds. */
+	if (!(_jobs_running && _jobs_depth > 0)) {
+		if (_jobs_running) DEBUG("Transport::inbound: jobs still running!");
+		while (_jobs_running) {
+			TRACE("Transport::inbound: sleeping...");
+			OS::sleep(0.0005);
+		}
 	}
 
 	if (!_identity) {
