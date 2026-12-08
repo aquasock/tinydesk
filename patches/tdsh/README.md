@@ -70,3 +70,33 @@ the parser already handles the longer value.
 cd third_party/tdsh
 git apply ../../patches/tdsh/0002-board-value-length.patch
 ```
+
+## 0004-ssh-measurement.patch
+
+**Measurement tooling, not a shipping change.** Applies to the pinned submodule
+on its own (do NOT also apply 0001), and puts SSH back in the build with the
+instrumentation that found the real fault.
+
+**What it contains:** `tdsh_ssh.c` back in the component, with the server stack
+cut to 12,288 (upstream's 18,432 is inherited with no measurement), a
+`TD_SSH_MEASUREMENT` override that lowers the 64 KiB internal-RAM floor to
+24 KiB so a start can be attempted at all, wolfSSH debug logging mirrored to
+`/fs/ssh.log`, and `DEBUG_WOLFSSH` added to the **wolfssh_local** component.
+
+**THE LIBRARY DEFINE IS THE IMPORTANT PART.** Defining `DEBUG_WOLFSSH` only on
+the `tdsh` consumer compiles wolfSSH's own `WOLFSSH_LOG` calls to nothing,
+because they are `#ifdef DEBUG_WOLFSSH` inside the library. The first trace
+attempt produced literally zero output for that reason. A future cycle chasing
+any wolfSSH fault should define it on `wolfssh_local` first.
+
+**What it found (core-log entry 55):** SSH starts, listens, advertises
+`SSH-2.0-wolfSSHv1.5.0`, negotiates algorithms, completes `KeyAgreeCurve25519_server`
+successfully, and then fails in `SignHEcdsa()`: `wc_ecc_sign_hash()` returns
+non-MP_OKAY, surfaced as `WS_ECC_E` (-1033). The client waits for
+`SSH2_MSG_KEX_ECDH_REPLY` and sees the connection closed. Regenerating the host
+key does not help. Removing `WOLFSSL_SMALL_STACK` does not help and overflows
+the stack instead.
+
+**So memory is NOT the blocker**, which is what entries 34-40 assumed. The
+server ran at 12,288 stack with 33 KB internal RAM free and zero allocator
+guard errors.

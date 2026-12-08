@@ -1,0 +1,108 @@
+diff --git a/include/tdsh_board.h b/include/tdsh_board.h
+index 7ffd404..43cea05 100644
+--- a/include/tdsh_board.h
++++ b/include/tdsh_board.h
+@@ -35,7 +35,10 @@ extern "C" {
+ #endif
+ 
+ #define TDSH_BOARD_KEY_MAX   40      /* longest key + 1 */
+-#define TDSH_BOARD_VALUE_MAX 96    /* longest value + 1 */
++/* 96 was "longest existing value + 1", but an allowlist of identity hashes
++ * needs 33 characters per entry, so the third device already overflows it.
++ * Raised to hold a small fleet without splitting the key. */
++#define TDSH_BOARD_VALUE_MAX 256   /* longest value + 1 */
+ 
+ typedef enum
+ {
+diff --git a/ports/esp_idf/components/tdsh/CMakeLists.txt b/ports/esp_idf/components/tdsh/CMakeLists.txt
+index 79803ab..fd1c0ad 100644
+--- a/ports/esp_idf/components/tdsh/CMakeLists.txt
++++ b/ports/esp_idf/components/tdsh/CMakeLists.txt
+@@ -63,6 +63,11 @@ idf_component_register(
+ )
+ 
+ target_compile_definitions(${COMPONENT_LIB} PRIVATE WOLFSSH_SFTP)
++# Measurement build only: wolfSSH traces its handshake, which is where entry 34
++# recorded it dying (SSH2_MSG_KEX_ECDH_REPLY). Remove before shipping.
++target_compile_definitions(${COMPONENT_LIB} PRIVATE DEBUG_WOLFSSH)
++target_compile_definitions(${COMPONENT_LIB} PRIVATE TD_SSH_MEASUREMENT)
++target_compile_definitions(${COMPONENT_LIB} PRIVATE "TD_SSH_LOG_FILE=\"/fs/ssh.log\"")
+ # Classic ESP32: libsmb2 comes after this component on the link line, so pull
+ # in the MD5 shim (src/tdsh_md5_rom.c) explicitly.
+ if(IDF_TARGET STREQUAL "esp32")
+diff --git a/ports/esp_idf/components/tdsh/src/tdsh_ssh.c b/ports/esp_idf/components/tdsh/src/tdsh_ssh.c
+index 462ab03..f274491 100644
+--- a/ports/esp_idf/components/tdsh/src/tdsh_ssh.c
++++ b/ports/esp_idf/components/tdsh/src/tdsh_ssh.c
+@@ -34,7 +34,10 @@
+ #include "tdsh_ssh_hostkey.h"
+ 
+ #define TDSH_SSH_DEFAULT_PORT 22
+-#define TDSH_SSH_SERVER_STACK 18432
++/* 18,432 WAS INHERITED WITH NO MEASUREMENT -- the only stack in this tree
++ * without one. The T-Watch Ultra port is testing what it actually needs:
++ * measured going in, not assumed. */
++#define TDSH_SSH_SERVER_STACK 12288
+ #define TDSH_SSH_MAX_CLIENTS  1
+ #define TDSH_SSH_SERVER_PRIO  4
+ 
+@@ -120,8 +123,19 @@ static void ssh_wolf_usb_log_cb(enum wolfSSH_LogLevel level,
+         n = (int)sizeof(line) - 1;
+     }
+ 
+-    /* Direct USB Serial/JTAG driver write: do NOT use printf/fprintf/ESP_LOG here. */
++    /* Direct USB Serial/JTAG driver write: do NOT use printf/fprintf/ESP_LOG
++     * here (see the recursion note above). The T-Watch Ultra ALSO mirrors to a
++     * file, because its USB console carries the desktop mirror and drowns the
++     * trace -- a file survives that and can be read over the network. */
+     (void)usb_serial_jtag_write_bytes(line, (size_t)n, 0);
++
++#ifdef TD_SSH_LOG_FILE
++    FILE *f = fopen(TD_SSH_LOG_FILE, "a");
++    if (f) {
++        fwrite(line, 1, (size_t)n, f);
++        fclose(f);
++    }
++#endif
+ }
+ 
+ #endif /* DEBUG_WOLFSSH */
+@@ -160,6 +174,20 @@ static uint8_t *s_ssh_heap_arena;
+ #define SSH_MIN_INTERNAL_FREE_PSRAM (64U * 1024U)
+ #define SSH_MIN_INTERNAL_FREE       (96U * 1024U)
+ 
++/*
++ * T-WATCH ULTRA MEASUREMENT OVERRIDE -- NOT FOR SHIPPING.
++ *
++ * The 64 KB floor above is a fixed constant, not a measured requirement, and
++ * entry 40 measured the real cost as 18,964 bytes of internal RAM. On this
++ * board the floor is what refuses a start, so it blocks the experiment that
++ * would settle whether SSH works at all. This board lowers it just enough to
++ * let a session be attempted; if the session fails, this goes back.
++ */
++#if defined(TD_SSH_MEASUREMENT)
++#undef  SSH_MIN_INTERNAL_FREE_PSRAM
++#define SSH_MIN_INTERNAL_FREE_PSRAM (24U * 1024U)
++#endif
++
+ /* Whether the arena is (or would be) in PSRAM. */
+ static bool ssh_arena_in_psram(void)
+ {
+diff --git a/ports/esp_idf/components/tdsh/src/tdsh_ssh_absent.c b/ports/esp_idf/components/tdsh/src/tdsh_ssh_absent.c
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/ports/esp_idf/components/wolfssh_local/CMakeLists.txt b/ports/esp_idf/components/wolfssh_local/CMakeLists.txt
+index a756f6f..28f86bc 100644
+--- a/ports/esp_idf/components/wolfssh_local/CMakeLists.txt
++++ b/ports/esp_idf/components/wolfssh_local/CMakeLists.txt
+@@ -33,6 +33,10 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC
+     WOLFSSL_USER_SETTINGS
+     WOLFSSH_SFTP
+     USE_OSE_API
++    # wolfSSH's own WOLFSSH_LOG calls are #ifdef DEBUG_WOLFSSH INSIDE the
++    # library, so defining it only on the consumer compiles them all away --
++    # which is why the first trace attempt produced nothing at all.
++    DEBUG_WOLFSSH
+ )
+ target_compile_options(${COMPONENT_LIB} PRIVATE
+     -Wno-error
