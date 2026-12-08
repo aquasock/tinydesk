@@ -60,6 +60,16 @@ stay updatable from upstream.
   cull loop above its cap indefinitely), plus the stage marks in
   `Reticulum.cpp` and `Packet.cpp`. See core-log entry 47.
 
+- **microReticulum — Link/outlet reference cycle broken.** `LinkData` owns
+  its `LinkChannelOutlet` through a `shared_ptr`, and the outlet held the
+  `Link` by value; a `Link` is a `shared_ptr` onto the `LinkData` it came from,
+  so `LinkData -> outlet -> Link -> LinkData` could never be freed by reference
+  counting. Every accepted connection leaked its link, its Channel and all
+  their buffers, and nothing was reclaimed at idle. Measured on this board:
+  six connections, six `LinkData` created, none destroyed. **File modified**:
+  `Link.cpp` resets the outlet at `link_closed()`, after `Channel::shutdown()`
+  has cleared the Channel's pointer to it. See core-log entry 49.
+
 - **TinyDesk Shell (`third_party/tdsh`) — SSH/SFTP compiled out, this port
   only.** The T-Watch Ultra retired its SSH server on 2026-12-07 (core-log
   entry 40): wolfSSH's server task needs one contiguous 18,432-byte internal

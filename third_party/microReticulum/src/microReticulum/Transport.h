@@ -521,6 +521,7 @@ namespace RNS {
 		inline static const LinkTable& link_table() { return _link_table; }
 		inline static const std::set<Link>& pending_links() { return _pending_links; }
 		inline static const std::set<Link>& active_links() { return _active_links; }
+		inline static size_t link_table_size() { return _link_table.size(); }
 		inline static const DestinationTable& destinations() { return _destinations; }
 		inline static const AnnounceTable& announce_table() { return _announce_table; }
 		inline static const AnnounceTable& held_announces() { return _held_announces; }

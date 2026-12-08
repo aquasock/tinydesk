@@ -45,6 +45,11 @@ void rnshd_poll(void);
  */
 void rnshd_service(void);
 
+/* Links the rnsh destination is still holding. Should return to zero after a
+ * session ends; a count that grows with connections is a leak. */
+#include <stddef.h>
+size_t rnshd_dest_links(void);
+
 /* The rnsh destination hash as hex, or "" before init. */
 const char* rnshd_hash_hex(void);
 

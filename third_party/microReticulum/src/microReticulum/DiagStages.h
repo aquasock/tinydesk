@@ -51,6 +51,15 @@ extern volatile uint32_t g_pkt_stage;
 extern volatile unsigned g_env_created;
 extern volatile unsigned g_env_destroyed;
 
+/* Channel and Link object lifetimes. A created count outrunning destroyed
+ * means the object graph is retained across sessions. */
+extern volatile unsigned g_chanobj_created;
+extern volatile unsigned g_chanobj_destroyed;
+extern volatile unsigned g_linkdata_created;
+extern volatile unsigned g_linkdata_destroyed;
+extern volatile unsigned g_linkobj_created;
+extern volatile unsigned g_linkobj_destroyed;
+
 /* Transport::outbound landmarks: 1 entry, 2 past the jobs wait, 3 before
  * transmit, 4 after transmit, 5 before receipt creation, 6 done. */
 extern volatile uint32_t g_out_stage;

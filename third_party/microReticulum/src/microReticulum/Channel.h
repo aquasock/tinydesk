@@ -264,7 +264,8 @@ private:
 private:
 	class Object {
 	public:
-		Object() {}
+		Object() { g_chanobj_created += 1; }
+		~Object() { g_chanobj_destroyed += 1; }
 		ChannelOutlet* _outlet = nullptr;
 		std::deque<std::shared_ptr<Envelope>> _tx_ring;
 		std::deque<std::shared_ptr<Envelope>> _rx_ring;

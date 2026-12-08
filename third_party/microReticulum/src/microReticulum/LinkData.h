@@ -21,6 +21,7 @@
 #include "Channel.h"
 #include "Interface.h"
 #include "Packet.h"
+#include "DiagStages.h"
 #include "Destination.h"
 #include "Bytes.h"
 #include "Type.h"
@@ -35,9 +36,11 @@ namespace RNS {
 	public:
 		LinkData(const Destination& destination) : _destination(destination) {
 			MEM("LinkData object copy created");
+			g_linkdata_created += 1;
 		}
 		virtual ~LinkData() {
 			MEM("LinkData object destroyed");
+			g_linkdata_destroyed += 1;
 		}
 	private:
 		Destination _destination;

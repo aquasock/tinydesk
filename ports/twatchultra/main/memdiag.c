@@ -317,6 +317,135 @@ static int cmd_mem(tdsh_session_t *session, int argc, char **argv)
     return 0;
 }
 
+
+/* ------------------------------------------------------------- heap trace
+
+   Standalone heap tracing, for finding why PSRAM blocks are lost. Six
+   candidate causes were eliminated by counters (core-log entry 48) and the
+   remainder needs the allocating call site, which only a trace can name.
+
+     heaptrace start        begin recording leaks
+     heaptrace dump         stop, write every surviving allocation to
+                            /sd/heaptrace.txt, and report how many
+     heaptrace off          stop recording and free the buffer
+
+   The dump goes to a file rather than the terminal because it is large and
+   the Terminal is 22 rows; read it back with head/tail in pieces. Each line is
+   "addr size frames..."; resolve the addresses to source lines on the host
+   with addr2line against build-desktop/tinydesk.elf, which is exactly what
+   the task's build tree holds. */
+#if !defined(NDEBUG) && defined(CONFIG_HEAP_TRACING)
+
+#define HT_RECORDS 1200
+static heap_trace_record_t *s_ht_buf;
+static bool s_ht_running;
+
+static int cmd_heaptrace(tdsh_session_t *session, int argc, char **argv)
+{
+    (void)session;
+    const char *sub = (argc > 1) ? argv[1] : "dump";
+
+    if (strcmp(sub, "start") == 0) {
+        if (s_ht_running) { printf("heaptrace: already running\n"); return 0; }
+        if (!s_ht_buf) {
+            s_ht_buf = heap_caps_malloc(sizeof(heap_trace_record_t) * HT_RECORDS,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!s_ht_buf) s_ht_buf = malloc(sizeof(heap_trace_record_t) * HT_RECORDS);
+        }
+        if (!s_ht_buf) { printf("heaptrace: no buffer\n"); return 1; }
+        if (heap_trace_init_standalone(s_ht_buf, HT_RECORDS) != ESP_OK) {
+            printf("heaptrace: init failed\n"); return 1;
+        }
+        /* LEAKS records only what is still allocated when dumped, which is
+           what a leak is; ALL would record frees too and fill the buffer. */
+        if (heap_trace_start(HEAP_TRACE_LEAKS) != ESP_OK) {
+            printf("heaptrace: start failed\n"); return 1;
+        }
+        s_ht_running = true;
+        printf("heaptrace: recording %d records\n", HT_RECORDS);
+        return 0;
+    }
+
+    if (strcmp(sub, "off") == 0) {
+        if (s_ht_running) heap_trace_stop();
+        s_ht_running = false;
+        printf("heaptrace: off\n");
+        return 0;
+    }
+
+    if (strcmp(sub, "dump") == 0) {
+        if (!s_ht_running && !s_ht_buf) { printf("heaptrace: not started\n"); return 1; }
+        if (s_ht_running) heap_trace_stop();
+        s_ht_running = false;
+
+        /* heap_trace_dump() prints through esp_rom_printf, and this port
+         * silences the ROM console at boot (quiet_usb_port), so its output
+         * goes nowhere. Read the records directly and write them here. */
+        heap_trace_summary_t summary;
+        heap_trace_summary(&summary);
+
+        FILE *f = fopen("/sd/heaptrace.txt", "w");
+        if (!f) { printf("heaptrace: cannot write /sd/heaptrace.txt\n"); return 1; }
+
+        size_t written = 0;
+        heap_trace_record_t rec;
+        for (size_t i = 0; i < summary.count; i++) {
+            if (heap_trace_get(i, &rec) != ESP_OK) continue;
+            if (!rec.address) continue;
+            fprintf(f, "%08x %u", (unsigned)(uintptr_t)rec.address, (unsigned)rec.size);
+            for (int fr = 0; fr < CONFIG_HEAP_TRACING_STACK_DEPTH; fr++) {
+                fprintf(f, " %08x", (unsigned)(uintptr_t)rec.alloced_by[fr]);
+            }
+            fputc('\n', f);
+            written++;
+        }
+        fclose(f);
+
+        printf("heaptrace: %u of %u record(s), overflow=%u, allocs=%u frees=%u\n",
+               (unsigned)written, (unsigned)summary.count,
+               (unsigned)summary.has_overflowed,
+               (unsigned)summary.total_allocations, (unsigned)summary.total_frees);
+        return 0;
+    }
+
+    if (strcmp(sub, "show") == 0) {
+        /* Paged read of the retained records, because one reply carries only
+         * about 97 lines before it hits the port's capture cap. */
+        size_t start = (argc > 2) ? (size_t)atoi(argv[2]) : 0;
+        size_t want  = (argc > 3) ? (size_t)atoi(argv[3]) : 80;
+
+        heap_trace_summary_t summary;
+        heap_trace_summary(&summary);
+        size_t end = start + want;
+        if (end > summary.count) end = summary.count;
+
+        heap_trace_record_t rec;
+        for (size_t i = start; i < end; i++) {
+            if (heap_trace_get(i, &rec) != ESP_OK) continue;
+            if (!rec.address) continue;
+            printf("%08x %u", (unsigned)(uintptr_t)rec.address, (unsigned)rec.size);
+            for (int fr = 0; fr < CONFIG_HEAP_TRACING_STACK_DEPTH; fr++) {
+                printf(" %08x", (unsigned)(uintptr_t)rec.alloced_by[fr]);
+            }
+            printf("\n");
+        }
+        printf("-- %u..%u of %u --\n", (unsigned)start, (unsigned)end,
+               (unsigned)summary.count);
+        return 0;
+    }
+
+    printf("usage: heaptrace [start|dump|show <from> <count>|off]\n");
+    return 2;
+}
+
+static const tdsh_command_t s_heaptrace_cmd = {
+    "heaptrace",
+    "heaptrace [start|dump|off]",
+    "Record heap allocations with their call sites, to /sd/heaptrace.txt",
+    cmd_heaptrace,
+    0,
+};
+#endif
 static const tdsh_command_t s_mem_cmd = {
     "mem",
     "mem [heap|tasks|blocks|regions]",
@@ -327,5 +456,8 @@ static const tdsh_command_t s_mem_cmd = {
 
 bool memdiag_register_command(void)
 {
+#if !defined(NDEBUG) && defined(CONFIG_HEAP_TRACING)
+    tdsh_register_command(&s_heaptrace_cmd);
+#endif
     return tdsh_register_command(&s_mem_cmd) == 0;
 }

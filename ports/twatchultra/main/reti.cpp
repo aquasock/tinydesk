@@ -98,6 +98,12 @@ extern volatile uint32_t g_jobs_entered;
 extern volatile uint32_t g_jobs_exited;
 extern volatile uint32_t g_jobs_threw;
 extern volatile uint32_t g_out_reentrant;
+extern volatile unsigned g_env_created;
+extern volatile unsigned g_env_destroyed;
+extern volatile unsigned g_chanobj_created;
+extern volatile unsigned g_chanobj_destroyed;
+extern volatile unsigned g_linkdata_created;
+extern volatile unsigned g_linkdata_destroyed;
 }
 
 /* Defined beside the ESP_LOG hook in ports/esp_idf/app/main.c: suppresses the
@@ -1617,7 +1623,13 @@ static int cmd_rns(tdsh_session_t *session, int argc, char **argv)
            (unsigned)RNS::Transport::active_links().size(),
            (unsigned)RNS::Transport::pending_links().size(),
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-    printf("held   receipts %u\n", (unsigned)RNS::Transport::receipts().size());
+    printf("held   receipts %u, dest links %u\n",
+           (unsigned)RNS::Transport::receipts().size(),
+           (unsigned)rnshd_dest_links());
+    printf("chanobj made %u, freed %u\n", g_chanobj_created, g_chanobj_destroyed);
+    printf("linkdata made %u, freed %u, link_table %u\n",
+           g_linkdata_created, g_linkdata_destroyed,
+           (unsigned)RNS::Transport::link_table_size());
     printf("env    made %u, freed %u, live %u\n",
            g_env_created, g_env_destroyed,
            (unsigned)(g_env_created > g_env_destroyed

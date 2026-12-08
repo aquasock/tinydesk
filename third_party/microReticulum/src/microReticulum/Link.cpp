@@ -13,6 +13,9 @@
  */
 
 #include "Link.h"
+#include "DiagStages.h"
+volatile unsigned g_linkdata_created = 0;
+volatile unsigned g_linkdata_destroyed = 0;
 
 #include "LinkData.h"
 #include "LinkChannelOutlet.h"
@@ -839,6 +842,26 @@ void Link::link_closed() {
 	if (_object->_channel) {
 		_object->_channel.shutdown();
 	}
+
+	/*
+	 * BREAK THE OUTLET'S REFERENCE CYCLE, OR EVERY LINK IS IMMORTAL.
+	 *
+	 * LinkData owns the outlet through a shared_ptr, and the outlet holds the
+	 * Link BY VALUE, and a Link is a shared_ptr onto the LinkData it came from:
+	 *
+	 *     LinkData -> _channel_outlet -> LinkChannelOutlet -> Link -> LinkData
+	 *
+	 * Reference counting can never free that. Measured on this board: six
+	 * connections created six LinkData and destroyed none, each retaining its
+	 * Channel and every buffer behind it, and nothing was reclaimed when the
+	 * board went idle (core-log entry 49).
+	 *
+	 * shutdown() has already cleared the Channel's raw outlet pointer, so the
+	 * outlet is unusable from here on and dropping it is the safe cut. The
+	 * LinkData still owns the Channel object itself; only the back-reference
+	 * that kept the loop alive is released.
+	 */
+	_object->_channel_outlet.reset();
 
 	_object->_prv.reset();
 	_object->_pub.reset();

@@ -311,3 +311,8 @@ CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT=y
 # connection interval without starving. It is the documented remedy, not a
 # guess.
 CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=32
+
+# Heap tracing, for locating the PSRAM leak (core-log entry 49).
+# Standalone records every allocation with its call site in a heap-backed
+# buffer; decode with idf.py heap-trace later or read it on the board.
+# CONFIG_HEAP_TRACING_STANDALONE is not set

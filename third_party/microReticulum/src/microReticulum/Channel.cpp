@@ -9,6 +9,8 @@ volatile uint32_t g_ch_teardowns = 0;
  * being retained -- the tx ring, or a reference cycle through the receipt
  * callbacks that capture the Channel's shared Object. */
 volatile unsigned g_env_created = 0;
+volatile unsigned g_chanobj_created = 0;
+volatile unsigned g_chanobj_destroyed = 0;
 volatile unsigned g_env_destroyed = 0;
 volatile uint32_t g_env_ring = 0;
 volatile uint32_t g_pkt_created = 0;

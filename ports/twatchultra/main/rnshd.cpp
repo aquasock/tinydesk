@@ -609,6 +609,13 @@ void rnshd_poll(void) {
 	run_and_reply(line);
 }
 
+/* Destination-side link count, for the leak investigation (entry 49). */
+size_t rnshd_dest_links(void)
+{
+	if (!s_dest) return 0;
+	return s_dest.link_count();
+}
+
 const char *rnshd_hash_hex(void) {
 	return s_dest_hex;
 }

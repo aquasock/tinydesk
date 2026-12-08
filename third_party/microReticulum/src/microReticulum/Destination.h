@@ -215,6 +215,11 @@ namespace RNS {
 
 		// CBA
 		bool has_link(const Link& link);
+
+		/* How many links this destination is holding. A destination-side set
+		 * that grows while Transport's own set stays flat is a leak, because
+		 * each Link retains its Channel, keys and buffers. */
+		inline size_t link_count() const { assert(_object); return _object->_links.size(); }
 		void remove_link(const Link& link);
 
 		inline std::string toString() const { if (!_object) return ""; return "{Destination:" + _object->_hash.toHex() + "}"; }
