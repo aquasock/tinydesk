@@ -120,7 +120,8 @@ static char s_dest_hex[33];
  * does not apply here. Measured before this was written: `rnsh -N` -- a client
  * that never identifies at all -- ran `whoami` and got root.
  *
- * THE LIST IS A BOARD SETTING: `board set rnsh.allow <hash>,<hash>`. Hashes are
+ * THE LIST IS A BOARD SETTING: `board set rns.allow <hash>,<hash>` (shared
+ * with the LXMF path; see reti.cpp). Hashes are
  * Reticulum IDENTITY hashes (32 hex characters), obtained with `rnsh -p`.
  *
  * FAIL CLOSED, in the same order the built-in policy uses: a session is
@@ -299,16 +300,24 @@ private:
  * asymmetry is deliberate: a typo in a security setting must lock people out,
  * not silently open the watch.
  */
+/*
+ * THE LIST LIVES IN reti.cpp NOW (`rns.allow`) AND BOTH DOORS READ IT.
+ *
+ * It began here as `rnsh.allow` (entry 50) and duplicated when the LXMF path
+ * needed the same check. One key, one list, one place to look -- an operator
+ * maintaining two lists to say "these are my devices" is how one of them ends
+ * up wrong. `rnsh.allow` is no longer read.
+ */
 static void allow_init(void)
 {
 	if (s_allow_enabled)
 		return;
 
-	const char *v = tdsh_board_get("rnsh.allow");
+	const char *v = tdsh_board_get("rns.allow");
 	if (!v || !v[0])
 	{
 		s_allow_enabled = false;
-		rnshd_note("authorisation DISABLED (no rnsh.allow)");
+		rnshd_note("authorisation DISABLED (no rns.allow)");
 		return;
 	}
 
@@ -340,7 +349,7 @@ static bool peer_authorised(void)
 	if (!s_allow_enabled)
 		return true;                 /* opt-in feature: unset means open */
 	if (!s_peer_authorised)
-		return false;                /* never identified, or not on the list */
+		return false;                /* never identified -- always refused */
 	return s_allow.count(s_peer_hex) > 0;
 }
 

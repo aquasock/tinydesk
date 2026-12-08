@@ -70,6 +70,18 @@ stay updatable from upstream.
   `Link.cpp` resets the outlet at `link_closed()`, after `Channel::shutdown()`
   has cleared the Channel's pointer to it. See core-log entry 49.
 
+- **microLXMF — null-identity guard in signature validation.** `validate_signature()`
+  tested `!_source` to decide whether to recall the sender's identity, but a
+  `Destination` rebuilt from a hash is non-null and carries no identity, so the
+  recall was skipped and the `validate()` below dereferenced a null identity and
+  aborted. Measured on the T-Watch Ultra: an LXMF message from a peer whose
+  identity was not cached took the board down with
+  `assert failed: RNS::Identity::validate(...) Identity.cpp:573 (_object)`.
+  Any peer could trigger it by sending without announcing first -- a denial of
+  service needing no credentials, only the address. The guard now tests
+  `!_source || !_source.identity()`. **File modified**: `LXMessage.cpp`. See
+  core-log entry 51.
+
 - **TinyDesk Shell (`third_party/tdsh`) — SSH/SFTP compiled out, this port
   only.** The T-Watch Ultra retired its SSH server on 2026-12-07 (core-log
   entry 40): wolfSSH's server task needs one contiguous 18,432-byte internal

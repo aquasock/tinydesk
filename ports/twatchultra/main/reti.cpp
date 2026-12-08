@@ -593,6 +593,73 @@ static std::shared_ptr<RetiAnnounceHandler> s_announce_handler;
 /* ----------------------------------------------------------------- helpers */
 
 /*
+ * THE ALLOWLIST, SHARED BY EVERY DOOR.
+ *
+ * Reticulum proves who connected; nothing decides whether that identity is
+ * welcome. Entry 50 put a list on the rnsh path. This is the same list, moved
+ * here so the LXMF path can consult it too -- an operator maintaining two
+ * lists to say "these are my devices" is a way to get one of them wrong.
+ *
+ * `board set rns.allow <hash>,<hash>`, identity hashes (32 hex characters,
+ * from `rnsh -p`). Absent key leaves the feature OFF, which is the behaviour
+ * every build before entry 50 had. PRESENT BUT UNPARSEABLE means NOBODY: a
+ * typo in a security setting must lock people out rather than open the watch.
+ *
+ * Both paths now read it, so there is one place to look and one thing to set.
+ */
+static std::set<std::string> s_allow;
+static bool s_allow_loaded;
+
+static void allow_init(void)
+{
+    if (s_allow_loaded)
+        return;
+    s_allow_loaded = true;
+
+    const char *v = tdsh_board_get("rns.allow");
+    if (!v || !v[0])
+    {
+        reti_note("allowlist DISABLED (no rns.allow)");
+        return;
+    }
+
+    std::string list = v;
+    size_t i = 0;
+    while (i < list.size())
+    {
+        size_t comma = list.find(',', i);
+        std::string tok = list.substr(i, (comma == std::string::npos) ? std::string::npos : comma - i);
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t' || tok.back() == '\r')) tok.pop_back();
+        if (tok.size() == 32)
+        {
+            for (char &ch : tok)
+                if (ch >= 'A' && ch <= 'F') ch = (char)(ch - 'A' + 'a');
+            s_allow.insert(tok);
+        }
+        if (comma == std::string::npos)
+            break;
+        i = comma + 1;
+    }
+    reti_note("allowlist ENABLED, %u identity hash(es)", (unsigned)s_allow.size());
+}
+
+/* True when the feature is off, or when this identity hash is listed. */
+static bool identity_allowed(const std::string &hex)
+{
+    allow_init();
+    const char *v = tdsh_board_get("rns.allow");
+    if (!v || !v[0])
+        return true;                        /* feature off */
+    std::string h = hex;
+    for (char &ch : h)
+        if (ch >= 'A' && ch <= 'F') ch = (char)(ch - 'A' + 'a');
+    return s_allow.count(h) > 0;
+}
+
+bool reti_identity_allowed(const std::string &hex) { return identity_allowed(hex); }
+
+/*
  * RUNNING A SHELL COMMAND ON BEHALF OF A MESSAGE.
  *
  * The mailbox is a remote console: a peer sends text, the watch runs it and
@@ -1155,6 +1222,59 @@ static void reti_task(void *arg)
             {
                 RNS::Destination reply_to(it->second, RNS::Type::Destination::OUT,
                                           RNS::Type::Destination::SINGLE, "lxmf", "delivery");
+
+                /*
+                 * THE SOURCE IDENTITY IS THE KEY, AND IT IS CHECKED BEFORE
+                 * ANYTHING RUNS. msg.source_hash() is the delivery
+                 * destination of the sender, derived from their identity --
+                 * the same hash an operator puts in `rns.allow`. Reticulum
+                 * has already validated the signature that binds the message
+                 * to that identity, so this is an authorisation decision on
+                 * proven ground, not a guess at the sender.
+                 */
+                /*
+                 * RESOLVE THE SENDER'S IDENTITY, DO NOT COMPARE THE DESTINATION.
+                 *
+                 * msg.source_hash() is the sender's LXMF DELIVERY destination,
+                 * not their identity -- microLXMF sets it from source.hash().
+                 * The whole point of one list shared with rnsh is that it holds
+                 * IDENTITY hashes, which are stable and are what `rnsh -p`
+                 * prints. So the destination is resolved back to the identity
+                 * that owns it, and the list is compared against that.
+                 *
+                 * recall() walks the destination store, which retains
+                 * announces; that is the same mechanism that lets this node
+                 * reply at all, so no new state is introduced here.
+                 */
+                std::string sender_ident;
+                {
+                    RNS::Identity src_id = RNS::Identity::recall(msg.source_hash());
+                    if (src_id)
+                        sender_ident = src_id.hash().toHex().c_str();
+                }
+                if (!reti_identity_allowed(sender_ident))
+                {
+                    reti_note("LXMF REFUSED command from dest %s ident %s (not on rns.allow)",
+                              msg.source_hash().toHex().c_str(),
+                              sender_ident.empty() ? "(unknown)" : sender_ident.c_str());
+                    try
+                    {
+                        RNS::Destination reply_to(it->second, RNS::Type::Destination::OUT,
+                                                  RNS::Type::Destination::SINGLE, "lxmf", "delivery");
+                        const std::string deny =
+                            "TinyDesk watch: this identity is not authorised";
+                        LXMF::LXMessage reply(reply_to, s_lxmf->delivery_destination(),
+                                              RNS::Bytes((const uint8_t *)deny.data(), deny.size()),
+                                              RNS::bytesFromString("re"),
+                                              LXMF::Type::Message::OPPORTUNISTIC);
+                        s_lxmf->handle_outbound(reply);
+                    }
+                    catch (const std::exception &e)
+                    {
+                        reti_note("LXMF deny reply threw: %s", e.what());
+                    }
+                    return;
+                }
 
                 /* A MESSAGE IS A COMMAND, BUT IT IS NOT RUN HERE.
                  *

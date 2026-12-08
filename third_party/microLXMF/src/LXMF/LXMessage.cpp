@@ -560,8 +560,18 @@ bool LXMessage::validate_signature() {
 
 	INFO("Validating message signature");
 
-	// Try to get source identity if not already available
-	if (!_source) {
+	/*
+	 * THE GUARD MUST TEST THE IDENTITY, NOT THE DESTINATION.
+	 *
+	 * A Destination reconstructed from a hash is non-null but carries no
+	 * identity, so `!_source` is false for it and the recall below was skipped
+	 * -- and then the validate() further down dereferences a null identity and
+	 * aborts. Measured on the T-Watch Ultra: an LXMF message from a peer whose
+	 * identity was not cached took the board down with
+	 *   assert failed: RNS::Identity::validate(...) Identity.cpp:573 (_object)
+	 * which any stranger can trigger by sending without announcing first.
+	 */
+	if (!_source || !_source.identity()) {
 		Identity source_identity = Identity::recall(_source_hash);
 		if (source_identity) {
 			_source = Destination(source_identity, RNS::Type::Destination::OUT, RNS::Type::Destination::SINGLE, "lxmf", "delivery");

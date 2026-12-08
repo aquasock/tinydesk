@@ -48,3 +48,25 @@ change stays visible in one file instead of hiding in a dirty working tree.
 that now refuses every start with a message about internal RAM. Hiding the row
 means changing `apps/network.c`, which is shared with other ports, so it was not
 done here.
+
+## 0002-board-value-length.patch
+
+Raises `TDSH_BOARD_VALUE_MAX` from 96 to 256.
+
+**Why.** `board set` rejects any value of 96 characters or more, and an
+allowlist of Reticulum identity hashes is 32 hex characters plus a separator
+per entry -- so two devices (65 characters) fit and the third (98) does not.
+The failure is loud only if you read the message: `board: keys are a-z 0-9 .
+_ - and values one line without #`, which describes the key syntax and says
+nothing about a too-long value. Measured by setting a three-hash list and
+finding it unchanged after reboot.
+
+**What it does.** One constant in `include/tdsh_board.h`. Nothing else changes;
+the parser already handles the longer value.
+
+**Apply.**
+
+```sh
+cd third_party/tdsh
+git apply ../../patches/tdsh/0002-board-value-length.patch
+```

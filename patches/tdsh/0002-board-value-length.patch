@@ -1,0 +1,16 @@
+diff --git a/include/tdsh_board.h b/include/tdsh_board.h
+index 7ffd404..43cea05 100644
+--- a/include/tdsh_board.h
++++ b/include/tdsh_board.h
+@@ -35,7 +35,10 @@ extern "C" {
+ #endif
+ 
+ #define TDSH_BOARD_KEY_MAX   40      /* longest key + 1 */
+-#define TDSH_BOARD_VALUE_MAX 96    /* longest value + 1 */
++/* 96 was "longest existing value + 1", but an allowlist of identity hashes
++ * needs 33 characters per entry, so the third device already overflows it.
++ * Raised to hold a small fleet without splitting the key. */
++#define TDSH_BOARD_VALUE_MAX 256   /* longest value + 1 */
+ 
+ typedef enum
+ {
