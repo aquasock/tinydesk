@@ -45,6 +45,12 @@ extern volatile uint32_t g_ch_teardowns;
 /* Packet::resend landmarks: 1 entry, 2 after pack(), 3 after outbound. */
 extern volatile uint32_t g_pkt_stage;
 
+/* Envelope lifetime. A created count that keeps outrunning destroyed means
+ * envelopes are retained -- by the tx ring, or by a reference cycle through
+ * the receipt callbacks that capture the Channel's shared Object. */
+extern volatile unsigned g_env_created;
+extern volatile unsigned g_env_destroyed;
+
 /* Transport::outbound landmarks: 1 entry, 2 past the jobs wait, 3 before
  * transmit, 4 after transmit, 5 before receipt creation, 6 done. */
 extern volatile uint32_t g_out_stage;

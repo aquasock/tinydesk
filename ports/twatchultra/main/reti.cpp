@@ -836,6 +836,17 @@ static void lxm_poll(void)
 static void reti_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void reti_note(const char *fmt, ...)
 {
+    /* `board set rns.notes 0` silences the log. It exists as a measurement
+     * switch: every note is an fopen/fprintf/fclose, and a leak that tracks
+     * the number of notes rather than the work done is a VFS one. */
+    static int notes_on = -1;
+    if (notes_on < 0)
+    {
+        const char *v = tdsh_board_get("rns.notes");
+        notes_on = !(v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
+    }
+    if (!notes_on) return;
+
     char line[160];
     va_list ap;
 
@@ -1600,6 +1611,26 @@ static int cmd_rns(tdsh_session_t *session, int argc, char **argv)
     printf("jobs   entered %u, exited %u, threw %u, reent %u\n",
            (unsigned)g_jobs_entered, (unsigned)g_jobs_exited,
            (unsigned)g_jobs_threw, (unsigned)g_out_reentrant);
+    /* The bookkeeping that outlives a session. A reply that leaves a link or a
+     * resource behind shows up here before it shows up as lost PSRAM. */
+    printf("live   links %u pending %u, psram %u\n",
+           (unsigned)RNS::Transport::active_links().size(),
+           (unsigned)RNS::Transport::pending_links().size(),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    printf("held   receipts %u\n", (unsigned)RNS::Transport::receipts().size());
+    printf("env    made %u, freed %u, live %u\n",
+           g_env_created, g_env_destroyed,
+           (unsigned)(g_env_created > g_env_destroyed
+                          ? g_env_created - g_env_destroyed : 0));
+    {
+        /* Blocks, not bytes: a rising allocated_blocks count is a leak, a
+         * steady count with falling free bytes is fragmentation. */
+        multi_heap_info_t info;
+        heap_caps_get_info(&info, MALLOC_CAP_SPIRAM);
+        printf("psram  alloc_blocks %u, free_blocks %u, alloc_bytes %u\n",
+               (unsigned)info.allocated_blocks, (unsigned)info.free_blocks,
+               (unsigned)info.total_allocated_bytes);
+    }
     printf("stack  %u bytes free (of %u)\n", reti_stack_free(), (unsigned)RETI_TASK_STACK);
     printf("heap   internal %u, psram %u\n",
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),

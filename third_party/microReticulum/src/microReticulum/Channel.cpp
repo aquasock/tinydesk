@@ -5,6 +5,14 @@ volatile uint32_t g_ch_stage = 0;
 volatile uint32_t g_ch_delivered = 0;
 volatile uint32_t g_ch_resends = 0;
 volatile uint32_t g_ch_teardowns = 0;
+/* Envelope lifetime: if created keeps outrunning destroyed, envelopes are
+ * being retained -- the tx ring, or a reference cycle through the receipt
+ * callbacks that capture the Channel's shared Object. */
+volatile unsigned g_env_created = 0;
+volatile unsigned g_env_destroyed = 0;
+volatile uint32_t g_env_ring = 0;
+volatile uint32_t g_pkt_created = 0;
+volatile uint32_t g_pkt_destroyed = 0;
 
 /*
  * Channel.cpp - the Channel layer for microReticulum. See Channel.h.

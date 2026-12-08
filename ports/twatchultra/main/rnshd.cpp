@@ -48,6 +48,9 @@ extern "C" {
  */
 extern "C" void td_log_quiet(int on);
 
+/* Board configuration: board.conf on the device, else the built-in copy. */
+extern "C" const char *tdsh_board_get(const char *key);
+
 static const char *TAG = "rnshd";
 
 /*
@@ -451,7 +454,15 @@ static void run_and_reply(const std::string &line) {
 
 	heap_caps_free(session);
 
-	/* Hand the output back, then the exit status. */
+	/* Hand the output back, then the exit status. `board set rnsh.reply 0`
+	 * suppresses it, which is also the switch used to tell an inbound-path
+	 * allocation from one in our own reply. */
+	const char *rep = tdsh_board_get("rnsh.reply");
+	const bool want_reply = !(rep && (rep[0] == '0' || rep[0] == 'n' || rep[0] == 'N'));
+	if (!want_reply) {
+		rnshd_note("reply suppressed by rnsh.reply");
+		return;
+	}
 	send_stream(s_channel, RNSHD_STDOUT, (const uint8_t *)s_capture, s_capture_len, true);
 	send_stream(s_channel, RNSHD_STDERR, nullptr, 0, true);
 

@@ -32,6 +32,7 @@
 #ifndef TWATCH_RNS_CHANNEL_H
 #define TWATCH_RNS_CHANNEL_H
 
+#include "DiagStages.h"
 #include "Destination.h"
 #include "Type.h"
 #include "Bytes.h"
@@ -128,7 +129,8 @@ public:
  */
 class Envelope {
 public:
-	Envelope() {}
+	Envelope() { g_env_created += 1; }
+	~Envelope() { g_env_destroyed += 1; }
 	/*
 	 * Defined in the .cpp because it parses the header, and parsing first is
 	 * load-bearing: Channel's sequence-window check runs before unpack(), so a
@@ -139,7 +141,7 @@ public:
 	 */
 	explicit Envelope(const Bytes& raw);
 	Envelope(std::shared_ptr<MessageBase> message, uint16_t sequence)
-		: _sequence(sequence), _message(std::move(message)) {}
+		: _sequence(sequence), _message(std::move(message)) { g_env_created += 1; }
 
 	/* Parse the header and hand the body to the factory for its MSGTYPE. */
 	bool unpack(const std::map<uint16_t, std::function<std::shared_ptr<MessageBase>()>>& factories);
