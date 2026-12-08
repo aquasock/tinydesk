@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,37 @@ static RNS::Destination s_dest({RNS::Type::NONE});
 static RNS::Channel s_channel({RNS::Type::NONE});
 static RNS::Link s_link({RNS::Type::NONE});
 static char s_dest_hex[33];
+
+/*
+ * AUTHORISATION: WHO IS ALLOWED TO RUN COMMANDS HERE.
+ *
+ * Reticulum proves who connected -- the link is encrypted to the destination's
+ * key and the peer proves possession of its own -- but nothing decides whether
+ * that identity is welcome. microReticulum has this feature already, as
+ * Destination::RequestHandler's ALLOW_NONE/ALLOW_ALL/ALLOW_LIST policy, and it
+ * is enforced in Link::handle_request(). That check covers the Request/Response
+ * API only. rnsh speaks Channel, which is a parallel path through the same
+ * Link and never passes through handle_request(), so the built-in allowlist
+ * does not apply here. Measured before this was written: `rnsh -N` -- a client
+ * that never identifies at all -- ran `whoami` and got root.
+ *
+ * THE LIST IS A BOARD SETTING: `board set rnsh.allow <hash>,<hash>`. Hashes are
+ * Reticulum IDENTITY hashes (32 hex characters), obtained with `rnsh -p`.
+ *
+ * FAIL CLOSED, in the same order the built-in policy uses: a session is
+ * unauthorised until a peer identifies AND its hash is on the list. A peer that
+ * never identifies is therefore refused, not waved through, and every message
+ * is checked as well as the link -- so a link that somehow outlived its
+ * authorisation cannot be used to run anything.
+ */
+static std::set<std::string> s_allow;   /* empty means "nobody" once enabled */
+static bool s_allow_enabled;            /* false only when the key is absent */
+static volatile bool s_peer_authorised;
+/* A refusal is sent, then the link is closed a moment later so the reply and
+ * the exit status actually leave. */
+static volatile bool s_refuse_pending;
+static uint32_t s_refuse_at_ms;
+static char s_peer_hex[33];
 
 /* A command a peer asked for, waiting for the node task to run it. */
 static volatile bool s_pending;
@@ -255,6 +287,62 @@ public:
 private:
 	std::vector<std::string> _cmdline;
 };
+
+/* ------------------------------------------------------- authorisation */
+
+/*
+ * Read the allowlist once. Absent key, or an empty value, means DISABLED --
+ * anyone may connect, which is the behaviour every earlier build had and what
+ * the bench expects until the operator opts in.
+ *
+ * PRESENT BUT UNPARSEABLE means ENABLED WITH AN EMPTY LIST, i.e. nobody. That
+ * asymmetry is deliberate: a typo in a security setting must lock people out,
+ * not silently open the watch.
+ */
+static void allow_init(void)
+{
+	if (s_allow_enabled)
+		return;
+
+	const char *v = tdsh_board_get("rnsh.allow");
+	if (!v || !v[0])
+	{
+		s_allow_enabled = false;
+		rnshd_note("authorisation DISABLED (no rnsh.allow)");
+		return;
+	}
+
+	s_allow_enabled = true;
+	std::string list = v;
+	size_t i = 0;
+	while (i < list.size())
+	{
+		size_t comma = list.find(',', i);
+		std::string tok = list.substr(i, (comma == std::string::npos) ? std::string::npos : comma - i);
+		while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+		while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+		if (tok.size() == 32)
+		{
+			for (char &ch : tok)
+				if (ch >= 'A' && ch <= 'F') ch = (char)(ch - 'A' + 'a');
+			s_allow.insert(tok);
+		}
+		if (comma == std::string::npos)
+			break;
+		i = comma + 1;
+	}
+	rnshd_note("authorisation ENABLED, %u identity hash(es)", (unsigned)s_allow.size());
+}
+
+/* True only when this session may run commands. Called per message. */
+static bool peer_authorised(void)
+{
+	if (!s_allow_enabled)
+		return true;                 /* opt-in feature: unset means open */
+	if (!s_peer_authorised)
+		return false;                /* never identified, or not on the list */
+	return s_allow.count(s_peer_hex) > 0;
+}
 
 /* ------------------------------------------------------- output capture */
 
@@ -490,6 +578,31 @@ static bool on_message(std::shared_ptr<RNS::MessageBase> message) {
 	switch (message->msgtype()) {
 	case RNSHD_EXECUTE: {
 		auto exec = std::static_pointer_cast<ExecuteCommandMessage>(message);
+
+		/*
+		 * THE ENFORCEMENT POINT. Everything else about authorisation only
+		 * sets state; this is where it is obeyed. Checked per message rather
+		 * than once at link time so a link cannot outlive its authority.
+		 */
+		if (!peer_authorised()) {
+			rnshd_note("REFUSED ExecuteCommand from unauthorised peer %.32s", s_peer_hex);
+			ESP_LOGW(TAG, "refused command from unauthorised peer");
+			/* Tell the peer plainly, then drop the session: a silent refusal
+			 * looks like a network fault, and an open link is pointless. */
+			/* Reply, then let the queued messages drain before tearing the
+			 * link down. Teardown in the same tick as the send discarded the
+			 * queue, and left the next connection unable to establish for a
+			 * few seconds -- measured by refusing a stranger and immediately
+			 * reconnecting as an authorised peer (core-log entry 50). */
+			s_channel.send(std::make_shared<StreamDataMessage>(
+				RNSHD_STDERR,
+				RNS::Bytes((const uint8_t *)"rnshd: peer not authorised\n", 27), true));
+			s_channel.send(std::make_shared<CommandExitedMessage>(126));
+			s_refuse_pending = true;
+			s_refuse_at_ms = (uint32_t)(esp_timer_get_time() / 1000) + 150;
+			return false;
+		}
+
 		if (s_pending) {
 			/* One at a time; a queued request would race the capture buffer. */
 			ESP_LOGW(TAG, "command already pending, dropping request");
@@ -527,6 +640,29 @@ static void on_link_established(RNS::Link &link) {
 	ESP_LOGI(TAG, "rnsh link established");
 	s_link = link;
 	s_channel = link.get_channel();
+
+	/*
+	 * A NEW LINK STARTS UNAUTHORISED. The peer's identity does not exist yet
+	 * at this point -- identification is a separate packet the client sends
+	 * after the link is up, and rnsh only sends it unless started with -N --
+	 * so anything decided here would be decided on no information. The
+	 * identified callback sets it, and peer_authorised() reads it per message.
+	 */
+	s_peer_authorised = false;
+	s_peer_hex[0] = '\0';
+	allow_init();
+	rnshd_note("link established, authorisation %s",
+	           s_allow_enabled ? "required" : "disabled");
+
+	if (s_allow_enabled) {
+		link.set_remote_identified_callback([](const RNS::Link &, const RNS::Identity &identity) {
+			auto hex = identity.hash().toHex();
+			snprintf(s_peer_hex, sizeof(s_peer_hex), "%s", hex.c_str());
+			s_peer_authorised = true;   /* identified; the list decides at use */
+			rnshd_note("peer identified %s (%s)", s_peer_hex,
+			           s_allow.count(s_peer_hex) ? "on list" : "NOT on list");
+		});
+	}
 	rnshd_note("rnsh link established: link status=%d channel=%d",
 	           (int)s_link.status(), (int)(s_channel ? 1 : 0));
 
@@ -602,6 +738,14 @@ void rnshd_service(void)
 }
 
 void rnshd_poll(void) {
+	if (s_refuse_pending &&
+	    (uint32_t)(esp_timer_get_time() / 1000) >= s_refuse_at_ms) {
+		s_refuse_pending = false;
+		rnshd_note("closing refused session");
+		if (s_link) s_link.teardown();
+		return;
+	}
+
 	if (!s_pending) return;
 	s_pending = false;
 
