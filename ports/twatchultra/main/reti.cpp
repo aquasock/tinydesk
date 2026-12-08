@@ -162,14 +162,27 @@ static const char *TAG = "reti";
  * stack cannot be executing when that happens. The heap is a different matter
  * and DOES live in PSRAM now; see components/rns/CMakeLists.txt.
  *
- * 20,480 BECAUSE THIS TASK RUNS THE SHELL. 8,192 was measured against
- * announces and LXMF only, and it was correct for that. rnshd_poll() now calls
- * tdsh_execute_line() here, and the first real command overflowed the stack --
- * caught by the coredump as "A stack overflow in task rns has been detected",
- * because the peer's only symptom is a channel that retries to exhaustion.
- * The desktop gives the same call 20,480 (TDSH_SHELL_TASK_STACK), and matching
- * it is the arithmetic that matters rather than a fresh guess. */
-#define RETI_TASK_STACK 20480
+ * THIS TASK RUNS THE SHELL, so its stack is sized by what a command costs.
+ * History: 8,192 was measured against announces and LXMF only and was correct
+ * for that; when rnshd_poll() began calling tdsh_execute_line() here the first
+ * real command overflowed it (entry 47), and 20,480 was chosen to match what
+ * the desktop gives the same call.
+ *
+ * SIZED FROM THE DEEPEST PATH, NOT FROM AN AVERAGE ONE. A stress run of
+ * eighteen commands -- large listings, an 8 KB `cat`, mem diagnostics, announce,
+ * module call -- reached 8,948 bytes, which suggested 12,288 would do. THEN
+ * MICROPYTHON WAS EXERCISED and the task reached 11,519, leaving 769 of 12,288:
+ * 94 percent used, under this port's own floor. Entry 39 made exactly this
+ * mistake on the shell by measuring before `py -c` had ever run, and entry 41
+ * reverted it.
+ *
+ * The rule this port applies is 4,096 bytes free at the worst OBSERVED point for
+ * any task that runs arbitrary code, because a high-water mark only records
+ * where a task has been. 11,519 + 4,096 = 15,615, so 16,384 is the smallest size
+ * that complies; it keeps 4,865 over the deepest measurement and returns 4,096
+ * bytes of internal RAM. A path that goes deeper still shows up as a coredump
+ * naming this task, which is how the 8,192 limit was caught. */
+#define RETI_TASK_STACK 16384
 
 /* 50 ms, the same tick the Nano port uses: Reticulum::loop() is cheap, and the
  * interface's own polling wants to run often enough that a path request is not

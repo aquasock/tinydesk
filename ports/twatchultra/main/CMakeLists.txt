@@ -117,7 +117,9 @@ endif()
 # files guard their defaults with #ifndef, so every other board in this tree is
 # unchanged.
 #
-#   tdsh  24,576 -> 20,480   worst observed 12,660 used; 7,820 free
+#   tdsh  24,576 -> 20,480 -> 18,432
+#                            worst observed 13,872 used (core-log entry 54);
+#                            4,560 free, just over the 4,096 floor
 #   UI     8,192 ->  6,144   worst observed  3,440 used; 2,704 free
 #
 # ENTRY 39 FIRST CUT THE SHELL TO 16,384 ON A 9,476-BYTE READING, AND ENTRY 41
@@ -135,7 +137,7 @@ endif()
 # while the seven above were all inside it (core-log entry 44).
 #
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
-    TDSH_BRIDGE_SHELL_STACK=20480
+    TDSH_BRIDGE_SHELL_STACK=18432
     UI_TASK_STACK=6144)
 
 # Pull slotb.o out of libmain.a even though nothing apparently needs it. main.c's
