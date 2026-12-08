@@ -609,6 +609,17 @@ static std::shared_ptr<RetiAnnounceHandler> s_announce_handler;
  */
 static std::set<std::string> s_allow;
 static bool s_allow_loaded;
+static bool s_allow_open;      /* no key: everyone */
+static bool s_allow_nobody;    /* key present but lists no valid identity */
+
+/* Two lowercase 32-character hex hashes compare as strings; nothing else. */
+static bool token_is_hash(const std::string &tok)
+{
+    if (tok.size() != 32) return false;
+    for (char ch : tok)
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+    return true;
+}
 
 static void allow_init(void)
 {
@@ -619,41 +630,65 @@ static void allow_init(void)
     const char *v = tdsh_board_get("rns.allow");
     if (!v || !v[0])
     {
-        reti_note("allowlist DISABLED (no rns.allow)");
+        s_allow_open = true;
+        reti_note("allowlist OPEN (rns.allow unset)");
         return;
     }
 
     std::string list = v;
+    while (!list.empty() && (list.back() == '\r' || list.back() == ' ')) list.pop_back();
+    for (char &ch : list)
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+
+    /* ONE KEY, THREE STATES, AND `none` IS THE THIRD. Before this there were
+     * two controls -- rns.allow for who, lxmf.shell for whether at all -- and
+     * an operator had to reason about which won. They are now one. */
+    if (list == "none")
+    {
+        s_allow_nobody = true;
+        reti_note("allowlist NONE (rns.allow=none) -- every peer refused");
+        return;
+    }
+
     size_t i = 0;
     while (i < list.size())
     {
         size_t comma = list.find(',', i);
         std::string tok = list.substr(i, (comma == std::string::npos) ? std::string::npos : comma - i);
         while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
-        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t' || tok.back() == '\r')) tok.pop_back();
-        if (tok.size() == 32)
-        {
-            for (char &ch : tok)
-                if (ch >= 'A' && ch <= 'F') ch = (char)(ch - 'A' + 'a');
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+        if (token_is_hash(tok))
             s_allow.insert(tok);
-        }
+        else if (!tok.empty())
+            reti_note("allowlist: ignoring malformed entry (%.40s)", tok.c_str());
         if (comma == std::string::npos)
             break;
         i = comma + 1;
     }
+
+    if (s_allow.empty())
+    {
+        /* Present but nothing valid. Lock rather than open: a typo in a
+         * security setting must fail safe. */
+        s_allow_nobody = true;
+        reti_note("allowlist NONE (rns.allow has no valid identity hashes)");
+        return;
+    }
     reti_note("allowlist ENABLED, %u identity hash(es)", (unsigned)s_allow.size());
 }
 
-/* True when the feature is off, or when this identity hash is listed. */
+/* The single authorisation decision, for every door. */
 static bool identity_allowed(const std::string &hex)
 {
     allow_init();
-    const char *v = tdsh_board_get("rns.allow");
-    if (!v || !v[0])
-        return true;                        /* feature off */
+    if (s_allow_open)   return true;
+    if (s_allow_nobody) return false;
+
     std::string h = hex;
     for (char &ch : h)
-        if (ch >= 'A' && ch <= 'F') ch = (char)(ch - 'A' + 'a');
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    if (h.empty())
+        return false;              /* unresolved sender fails closed */
     return s_allow.count(h) > 0;
 }
 
@@ -783,24 +818,6 @@ static bool lxm_run_command(const std::string &line, std::string &out, bool &tru
     out.assign(s_lxm_capture, s_lxm_capture_len);
     truncated = (s_lxm_capture_len >= RETI_LXMF_REPLY_MAX);
     return true;
-}
-
-/*
- * WHETHER A MESSAGE MAY RUN A COMMAND AT ALL, AND THAT IS A BOARD SETTING.
- *
- * There is no authentication on this path: any peer that can address the watch
- * can send it text. Running that text as root is a real capability to hand out,
- * so it is switchable -- `board set lxmf.shell 0` in the Terminal turns it off
- * and the watch falls back to replying with its identity instead of executing.
- * Default is on, because that is what the bench asked for; the note here is so
- * that nobody enables it by accident on a board that is reachable.
- */
-static bool lxm_shell_enabled(void)
-{
-    const char *v = tdsh_board_get("lxmf.shell");
-    if (!v || !v[0])
-        return true;            /* unset means the feature the bench expects */
-    return !(v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F');
 }
 
 /*
@@ -1285,13 +1302,10 @@ static void reti_task(void *arg)
                  * immediately with a short line, because silence reads as a lost
                  * message and a peer will retry or give up wrongly. */
                 std::string text;
-                if (!lxm_shell_enabled())
                 {
-                    text = "TinyDesk watch: command execution is off "
-                           "(board set lxmf.shell 1 to enable)";
-                }
-                else
-                {
+                    /* The allowlist has already decided. There is no second,
+                     * coarser switch: `rns.allow` absent means open, a list
+                     * means those identities, and `none` means nobody. */
                     std::string cmd = body;
                     while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r' || cmd.back() == ' '))
                         cmd.pop_back();
