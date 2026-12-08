@@ -1,0 +1,595 @@
+diff --git a/ports/esp_idf/components/tdsh/src/tdsh_ssh.c b/ports/esp_idf/components/tdsh/src/tdsh_ssh.c
+index 462ab03..2b81dce 100644
+--- a/ports/esp_idf/components/tdsh/src/tdsh_ssh.c
++++ b/ports/esp_idf/components/tdsh/src/tdsh_ssh.c
+@@ -19,6 +19,7 @@
+ #include "multi_heap.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
++#include "freertos/semphr.h"
+ #include "driver/usb_serial_jtag.h"
+ 
+ #include <wolfssl/wolfcrypt/memory.h>
+@@ -26,6 +27,8 @@
+ #include <wolfssl/wolfcrypt/ecc.h>
+ #include <wolfssl/wolfcrypt/random.h>
+ #include <wolfssl/wolfcrypt/sha256.h>
++#include <wolfssl/wolfcrypt/curve25519.h>
++#include <wolfssl/wolfcrypt/logging.h>
+ #include "nvs.h"
+ #include <wolfssh/ssh.h>
+ #include <wolfssh/log.h>
+@@ -34,7 +37,23 @@
+ #include "tdsh_ssh_hostkey.h"
+ 
+ #define TDSH_SSH_DEFAULT_PORT 22
+-#define TDSH_SSH_SERVER_STACK 18432
++/*
++ * SSH SERVER STACK -- DERIVED FROM MEASUREMENT, NOT INHERITED.
++ *
++ * The inherited value was 18,432 with nothing behind it. Entry 56 measured
++ * this task at 12,288 bytes: 8,700 used at the worst point over five real
++ * handshakes, leaving 3,588 free.
++ *
++ * 3,588 IS NOT ENOUGH. This task runs the SSH shell, and the shell runs
++ * tdsh_execute_line() -- so `py`, a game, or anything else an SSH user asks
++ * for executes on THIS stack. The port's rule for a task that runs arbitrary
++ * code is 4,096 bytes free at the worst observed point, so the floor is
++ * 8,700 + 4,096 = 12,796, rounded up to 13,312 (13 KiB).
++ *
++ * `ssh status` prints the live figure, so the next person can check rather
++ * than trust this comment.
++ */
++#define TDSH_SSH_SERVER_STACK 13312
+ #define TDSH_SSH_MAX_CLIENTS  1
+ #define TDSH_SSH_SERVER_PRIO  4
+ 
+@@ -120,12 +139,39 @@ static void ssh_wolf_usb_log_cb(enum wolfSSH_LogLevel level,
+         n = (int)sizeof(line) - 1;
+     }
+ 
+-    /* Direct USB Serial/JTAG driver write: do NOT use printf/fprintf/ESP_LOG here. */
++    /* Direct USB Serial/JTAG driver write: do NOT use printf/fprintf/ESP_LOG
++     * here (see the recursion note above). The T-Watch Ultra ALSO mirrors to a
++     * file: its USB console carries the desktop mirror and drowns the trace. */
+     (void)usb_serial_jtag_write_bytes(line, (size_t)n, 0);
++
++#ifdef TD_SSH_LOG_FILE
++    FILE *f = fopen(TD_SSH_LOG_FILE, "a");
++    if (f) {
++        fwrite(line, 1, (size_t)n, f);
++        fclose(f);
++    }
++#endif
+ }
+ 
+ #endif /* DEBUG_WOLFSSH */
+ 
++#if defined(DEBUG_WOLFSSL) && defined(TD_SSH_LOG_FILE)
++/* wolfSSL's callback takes a finished string; wolfSSH's takes a va_list. */
++static void ssh_wolfssl_file_log_cb(const int level, const char *const msg)
++{
++    if (msg == NULL)
++    {
++        return;
++    }
++    FILE *f = fopen(TD_SSH_LOG_FILE, "a");
++    if (f)
++    {
++        fprintf(f, "[wolfSSL][%d] %s\r\n", level, msg);
++        fclose(f);
++    }
++}
++#endif
++
+ typedef struct
+ {
+     uint32_t magic;
+@@ -144,7 +190,6 @@ static volatile int s_active_clients;
+ static volatile int s_start_result = SSH_START_PENDING;
+ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+ static bool s_wolfssh_initialized;
+-static bool s_allocators_installed;
+ static multi_heap_handle_t s_ssh_private_heap;
+ #define SSH_PRIVATE_HEAP_SIZE (64U * 1024U)
+ /* The arena is allocated on the first `ssh start` (not a static buffer, so
+@@ -153,6 +198,45 @@ static multi_heap_handle_t s_ssh_private_heap;
+  * because wolfSSL's allocator stays installed. */
+ static uint8_t *s_ssh_heap_arena;
+ 
++/* How hard the arena is pushed. Entry 55's sign failure was MEMORY_E inside
++ * wc_ecc_sign_hash, which allocates from here; these counters are what showed
++ * the arena was never being used at all. */
++static uint32_t s_arena_fail_count;
++static size_t   s_arena_fail_worst;
++
++/*
++ * THE ARENA NEEDS A LOCK, now that it is wolfSSL's real heap.
++ *
++ * multi_heap is not thread-safe, and two tasks allocate from this arena at the
++ * same time by design: the SSH server task (a session's buffers and bignums)
++ * and the shell task (`ssh status` reads the arena, the `mem` commands run,
++ * MicroPython may allocate). With SSH on by default this stops being
++ * theoretical. Recursive, because a realloc path allocates while holding it.
++ */
++static SemaphoreHandle_t s_arena_lock;
++
++static void arena_lock(void)
++{
++    if (s_arena_lock == NULL)
++    {
++        /* Created on first use: the arena is too, and both can be reached
++         * from either task. A race here only wastes a handle, never memory. */
++        SemaphoreHandle_t h = xSemaphoreCreateRecursiveMutex();
++        if (h != NULL && s_arena_lock == NULL)
++            s_arena_lock = h;
++        else if (h != NULL)
++            vSemaphoreDelete(h);
++    }
++    if (s_arena_lock != NULL)
++        (void)xSemaphoreTakeRecursive(s_arena_lock, portMAX_DELAY);
++}
++
++static void arena_unlock(void)
++{
++    if (s_arena_lock != NULL)
++        (void)xSemaphoreGiveRecursive(s_arena_lock);
++}
++
+ /* Free internal RAM the server wants before it starts, besides the arena.
+  * With the arena in PSRAM, internal RAM only has to hold the server and shell
+  * task stacks (18 + 24 KB, internal because SFTP writes flash) and socket
+@@ -160,6 +244,23 @@ static uint8_t *s_ssh_heap_arena;
+ #define SSH_MIN_INTERNAL_FREE_PSRAM (64U * 1024U)
+ #define SSH_MIN_INTERNAL_FREE       (96U * 1024U)
+ 
++/*
++ * THE 64 KB FLOOR ABOVE WAS INHERITED, NOT MEASURED.
++ *
++ * It is the fifth inherited constant this port has found inflated. What is
++ * actually needed is the server task's own stack (TDSH_SSH_SERVER_STACK,
++ * 12,288 measured in entry 55) plus room for the shell task that reads this
++ * server's status and for lwIP's socket buffers. Entry 56 measured the whole
++ * server at 33,587 bytes of internal RAM free *while running and serving*, so
++ * a 24 KB floor leaves the port's 4 KB arbitrary-code rule intact on top of
++ * the stack. The arena itself lives in PSRAM and is not part of this.
++ *
++ * An SSH shell can run `py`, so this task carries arbitrary code: the port's
++ * rule is 4,096 bytes free at the worst observed point, not 2,048.
++ */
++#undef  SSH_MIN_INTERNAL_FREE_PSRAM
++#define SSH_MIN_INTERNAL_FREE_PSRAM (24U * 1024U)
++
+ /* Whether the arena is (or would be) in PSRAM. */
+ static bool ssh_arena_in_psram(void)
+ {
+@@ -229,22 +330,52 @@ static bool ssh_mem_validate(void *ptr, bool log_error)
+     return true;
+ }
+ 
++static int ssh_private_heap_ensure(void);
++
+ static void *ssh_private_malloc(size_t size)
+ {
+     if (size == 0)
+         size = 1;
+-    if (!s_ssh_private_heap)
++
++    /* The lock is taken before the lazy creation: multi_heap_register is no
++     * more thread-safe than multi_heap_malloc, and two tasks reaching the
++     * first allocation together would otherwise both try to register. */
++    arena_lock();
++    if (ssh_private_heap_ensure() != 0)
++    {
++        arena_unlock();
+         return NULL;
++    }
+     if (size > UINT32_MAX - sizeof(ssh_mem_hdr_t) - SSH_MEM_REDZONE_SIZE)
++    {
++        arena_unlock();
+         return NULL;
++    }
+ 
+     size_t total = sizeof(ssh_mem_hdr_t) + size + SSH_MEM_REDZONE_SIZE;
++
+     ssh_mem_hdr_t *hdr = (ssh_mem_hdr_t *)multi_heap_malloc(s_ssh_private_heap, total);
+     if (!hdr)
+     {
++        s_arena_fail_count++;
++        if (total > s_arena_fail_worst)
++            s_arena_fail_worst = total;
++        arena_unlock();          /* log outside the lock: it can be slow */
+         ESP_LOGE(TAG, "wolfSSL private heap exhausted: request=%u free=%u",
+                  (unsigned)size,
+                  (unsigned)multi_heap_free_size(s_ssh_private_heap));
++#ifdef TD_SSH_LOG_FILE
++        {
++            FILE *f = fopen(TD_SSH_LOG_FILE, "a");
++            if (f)
++            {
++                fprintf(f, "[arena] EXHAUSTED request=%u total=%u free=%u\r\n",
++                        (unsigned)size, (unsigned)total,
++                        (unsigned)multi_heap_free_size(s_ssh_private_heap));
++                fclose(f);
++            }
++        }
++#endif
+         return NULL;
+     }
+ 
+@@ -254,6 +385,7 @@ static void *ssh_private_malloc(size_t size)
+     hdr->reserved = 0;
+     void *user = (void *)(hdr + 1);
+     memset((uint8_t *)user + size, SSH_MEM_GUARD_BYTE, SSH_MEM_REDZONE_SIZE);
++    arena_unlock();
+     return user;
+ }
+ 
+@@ -269,8 +401,10 @@ static void ssh_private_free(void *ptr)
+         return;
+     }
+     (void)ssh_mem_validate(ptr, true);
++    arena_lock();
+     hdr->magic = 0;
+     multi_heap_free(s_ssh_private_heap, hdr);
++    arena_unlock();
+ }
+ 
+ static void *ssh_private_realloc(void *ptr, size_t size)
+@@ -283,12 +417,17 @@ static void *ssh_private_realloc(void *ptr, size_t size)
+         return NULL;
+     }
+ 
++    /* Recursive, so the malloc/free below re-enter harmlessly; holding it
++     * across the move keeps the header read and the copy consistent. */
++    arena_lock();
++
+     ssh_mem_hdr_t *old_hdr = ((ssh_mem_hdr_t *)ptr) - 1;
+     if (old_hdr->magic != SSH_MEM_MAGIC ||
+         old_hdr->size_xor != (old_hdr->size ^ 0xFFFFFFFFu))
+     {
+         ESP_LOGE(TAG, "wolfSSL realloc refused: invalid allocator header at %p", ptr);
+         s_guard_errors++;
++        arena_unlock();
+         return NULL;
+     }
+ 
+@@ -296,30 +435,43 @@ static void *ssh_private_realloc(void *ptr, size_t size)
+     size_t old_size = old_hdr->size;
+     void *next = ssh_private_malloc(size);
+     if (!next)
++    {
++        arena_unlock();
+         return NULL;
++    }
+     memcpy(next, ptr, old_size < size ? old_size : size);
+     ssh_private_free(ptr);
++    arena_unlock();
+     return next;
+ }
+ 
+-static int ssh_install_allocators(void)
++/*
++ * The arena is created on the FIRST wolfSSL allocation rather than at
++ * `ssh start`, because XMALLOC now points here for the whole library's life --
++ * wolfSSH_Init() itself allocates, and a NULL return would kill init before
++ * the server ever got a chance to set anything up.
++ */
++static int ssh_private_heap_ensure(void)
+ {
+-    if (s_allocators_installed)
++    if (s_ssh_private_heap)
+         return 0;
+ 
+     if (!s_ssh_heap_arena)
+     {
+ #if CONFIG_SPIRAM
+-        s_ssh_heap_arena = heap_caps_aligned_alloc(16, SSH_PRIVATE_HEAP_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++        s_ssh_heap_arena = heap_caps_aligned_alloc(16, SSH_PRIVATE_HEAP_SIZE,
++                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+ #endif
+         if (!s_ssh_heap_arena)
+-            s_ssh_heap_arena = heap_caps_aligned_alloc(16, SSH_PRIVATE_HEAP_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++            s_ssh_heap_arena = heap_caps_aligned_alloc(16, SSH_PRIVATE_HEAP_SIZE,
++                                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+         if (!s_ssh_heap_arena)
+         {
+             ESP_LOGE(TAG, "no %u bytes for the private SSH heap", (unsigned)SSH_PRIVATE_HEAP_SIZE);
+             return -1;
+         }
+     }
++
+     s_ssh_private_heap = multi_heap_register(s_ssh_heap_arena, SSH_PRIVATE_HEAP_SIZE);
+     if (!s_ssh_private_heap)
+     {
+@@ -328,23 +480,38 @@ static int ssh_install_allocators(void)
+         return -1;
+     }
+ 
+-    int rc = wolfSSL_SetAllocators(
+-        (wolfSSL_Malloc_cb)ssh_private_malloc,
+-        (wolfSSL_Free_cb)ssh_private_free,
+-        (wolfSSL_Realloc_cb)ssh_private_realloc);
+-    if (rc != 0)
+-    {
+-        ESP_LOGE(TAG, "wolfSSL_SetAllocators failed: %d", rc);
+-        return -1;
+-    }
+-
+-    s_allocators_installed = true;
+-    ESP_LOGI(TAG, "wolfSSL allocator isolated to private %s heap: size=%u free=%u",
+-             ssh_arena_where(), (unsigned)SSH_PRIVATE_HEAP_SIZE,
+-             (unsigned)multi_heap_free_size(s_ssh_private_heap));
++    ESP_LOGI(TAG, "wolfSSL heap is the local arena in %s: size=%u",
++             ssh_arena_where(), (unsigned)SSH_PRIVATE_HEAP_SIZE);
+     return 0;
+ }
+ 
++/*
++ * wolfSSL's heap, via XMALLOC_USER in user_settings.h. wolfcrypt/types.h
++ * declares these three by name and the application implements them; without
++ * them the ESP-IDF port would send every wolfSSL allocation to pvPortMalloc
++ * (internal RAM) and the arena above would be dead weight.
++ */
++void *XMALLOC(size_t size, void *heap, int type)
++{
++    (void)heap;
++    (void)type;
++    return ssh_private_malloc(size);
++}
++
++void *XREALLOC(void *ptr, size_t size, void *heap, int type)
++{
++    (void)heap;
++    (void)type;
++    return ssh_private_realloc(ptr, size);
++}
++
++void XFREE(void *ptr, void *heap, int type)
++{
++    (void)heap;
++    (void)type;
++    ssh_private_free(ptr);
++}
++
+ static void ssh_heap_stats(const char *stage)
+ {
+     unsigned private_free = s_ssh_private_heap
+@@ -1057,7 +1224,7 @@ static int ssh_prepare_server_context(void)
+ {
+     ssh_heap_stats("SSH init: begin");
+ 
+-    if (ssh_install_allocators() != 0)
++    if (ssh_private_heap_ensure() != 0)
+     {
+         return -1;
+     }
+@@ -1069,6 +1236,12 @@ static int ssh_prepare_server_context(void)
+         wolfSSH_SetLoggingCb(ssh_wolf_usb_log_cb);
+         wolfSSH_Debugging_ON();
+         ESP_LOGI(TAG, "wolfSSH debug logging enabled (direct USB Serial/JTAG callback)");
++#endif
++#if defined(DEBUG_WOLFSSL) && defined(TD_SSH_LOG_FILE)
++        /* wolfSSH's trace stops at wolfSSL's door; this opens it. */
++        wolfSSL_Debugging_ON();
++        wolfSSL_SetLoggingCb(ssh_wolfssl_file_log_cb);
++        ESP_LOGI(TAG, "wolfSSL debug logging enabled (file callback)");
+ #endif
+         ESP_LOGI(TAG, "SSH init stage: wolfSSH_Init");
+         if (wolfSSH_Init() != WS_SUCCESS)
+@@ -1334,11 +1507,116 @@ int tdsh_ssh_set_running(bool on)
+     return on ? ssh_start(s_port ? s_port : TDSH_SSH_DEFAULT_PORT) : ssh_stop();
+ }
+ 
++#if defined(TD_SSH_MEASUREMENT)
++/*
++ * MEASUREMENT ONLY -- "ssh selftest".
++ *
++ * Entry 55 narrowed the handshake fault to wc_ecc_sign_hash returning
++ * non-MP_OKAY inside SignHEcdsa, and wolfSSH's trace stops at wolfSSL's door
++ * without saying which call or which code. This runs the same crypto the
++ * handshake runs, in the same order, and prints every return code, so one
++ * boot answers it instead of one handshake per hypothesis.
++ */
++static int ssh_selftest(void)
++{
++    int ret, i;
++    uint8_t digest[WC_SHA256_DIGEST_SIZE];
++    uint8_t sig[144];
++    uint8_t rnd[32];
++    word32 sigSz;
++
++    memset(digest, 0x5A, sizeof(digest));
++
++    WC_RNG *rng = wc_rng_new(NULL, 0, NULL);
++    printf("st rng_new          : %s\n", rng ? "ok" : "FAIL");
++    if (!rng)
++        return 1;
++    for (i = 0; i < 2; i++)
++    {
++        ret = wc_RNG_GenerateBlock(rng, rnd, sizeof(rnd));
++        printf("st rng_block %d      : %d\n", i, ret);
++    }
++
++    ecc_key *k = wc_ecc_key_new(NULL);
++    printf("st ecc_key_new      : %s\n", k ? "ok" : "FAIL");
++    if (!k)
++    {
++        wc_rng_free(rng);
++        return 1;
++    }
++
++    ret = wc_ecc_make_key_ex(rng, 32, k, ECC_SECP256R1);
++    printf("st make_key         : %d\n", ret);
++    if (ret == 0)
++    {
++        printf("st   type=%d idx=%d dp=%s\n", k->type, k->idx, k->dp ? "yes" : "no");
++        for (i = 0; i < 3; i++)
++        {
++            sigSz = sizeof(sig);
++            ret = wc_ecc_sign_hash(digest, sizeof(digest), sig, &sigSz, rng, k);
++            printf("st sign fresh %d     : %d (sz=%u)\n", i, ret, (unsigned)sigSz);
++        }
++    }
++
++    /* The handshake does curve25519 key agreement in this same task first. */
++    {
++        curve25519_key ck;
++        ret = wc_curve25519_init(&ck);
++        printf("st c25519 init      : %d\n", ret);
++        ret = wc_curve25519_make_key(rng, 32, &ck);
++        printf("st c25519 make      : %d\n", ret);
++        wc_curve25519_free(&ck);
++        sigSz = sizeof(sig);
++        ret = wc_ecc_sign_hash(digest, sizeof(digest), sig, &sigSz, rng, k);
++        printf("st sign after c25519: %d\n", ret);
++    }
++
++    /* The real host key, decoded exactly as the server decodes it. */
++    {
++        uint8_t der[HOSTKEY_DER_MAX];
++        size_t der_len = sizeof(der);
++        if (hostkey_load(der, &der_len))
++        {
++            ecc_key *hk = wc_ecc_key_new(NULL);
++            word32 idx = 0;
++            ret = wc_EccPrivateKeyDecode(der, &idx, hk, (word32)der_len);
++            printf("st hostkey decode   : %d (idx=%u len=%u)\n",
++                   ret, (unsigned)idx, (unsigned)der_len);
++            if (ret == 0)
++            {
++                printf("st   type=%d idx=%d dp=%s\n", hk->type, hk->idx, hk->dp ? "yes" : "no");
++                for (i = 0; i < 2; i++)
++                {
++                    sigSz = sizeof(sig);
++                    ret = wc_ecc_sign_hash(digest, sizeof(digest), sig, &sigSz, rng, hk);
++                    printf("st sign host %d      : %d (sz=%u)\n", i, ret, (unsigned)sigSz);
++                }
++                if (ret == 0)
++                {
++                    int ok = 0;
++                    int v = wc_ecc_verify_hash(sig, sigSz, digest, sizeof(digest), &ok, hk);
++                    printf("st verify           : %d ok=%d\n", v, ok);
++                }
++            }
++            wc_ecc_key_free(hk);
++        }
++        else
++        {
++            printf("st hostkey load     : none stored\n");
++        }
++    }
++
++    wc_ecc_key_free(k);
++    wc_rng_free(rng);
++    return 0;
++}
++#endif /* TD_SSH_MEASUREMENT */
++
+ int tdsh_cmd_ssh(tdsh_session_t *session, int argc, char **argv)
+ {
+     if (argc < 2)
+     {
+-        printf("usage: ssh <start|stop|restart|status> [port] | ssh hostkey [new]\n");
++        printf("usage: ssh <start|stop|restart|status|selftest> [port] | ssh hostkey [new]\n");
+         return 2;
+     }
+ 
+@@ -1380,11 +1658,26 @@ int tdsh_cmd_ssh(tdsh_session_t *session, int argc, char **argv)
+         if (s_hostkey_kind)
+             printf("Host key: %s, %s\n", s_hostkey_kind, s_hostkey_fp);
+         printf("Active clients: %d / %d\n", client_count_get(), TDSH_SSH_MAX_CLIENTS);
+-        printf("wolfSSL allocator: %s%s\n", s_allocators_installed ? "private heap in " : "not initialized",
+-               s_allocators_installed ? ssh_arena_where() : "");
++        if (s_server_task != NULL)
++            printf("Server stack: %u bytes, %u unused at worst\n",
++                   (unsigned)TDSH_SSH_SERVER_STACK,
++                   (unsigned)uxTaskGetStackHighWaterMark(s_server_task) * sizeof(StackType_t));
++        printf("wolfSSL heap: %s%s\n", s_ssh_private_heap ? "port arena in " : "not initialized",
++               s_ssh_private_heap ? ssh_arena_where() : "");
+         printf("Private SSH heap: %u bytes (%s)\n", (unsigned)SSH_PRIVATE_HEAP_SIZE,
+                s_ssh_heap_arena ? "allocated" : "allocated on the first start");
+         printf("Allocator guard errors: %u\n", (unsigned)s_guard_errors);
++        if (s_ssh_private_heap)
++        {
++            multi_heap_info_t ai;
++            multi_heap_get_info(s_ssh_private_heap, &ai);
++            printf("Arena %u bytes: free %u, largest %u, min-ever %u, used %u\n",
++                   (unsigned)SSH_PRIVATE_HEAP_SIZE, (unsigned)ai.total_free_bytes,
++                   (unsigned)ai.largest_free_block, (unsigned)ai.minimum_free_bytes,
++                   (unsigned)ai.total_allocated_bytes);
++            printf("Arena exhausted: %u times, worst request %u bytes\n",
++                   (unsigned)s_arena_fail_count, (unsigned)s_arena_fail_worst);
++        }
+         printf("Internal RAM free: %u bytes\n",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+         return 0;
+@@ -1396,6 +1689,11 @@ int tdsh_cmd_ssh(tdsh_session_t *session, int argc, char **argv)
+         return 1;
+     }
+ 
++#if defined(TD_SSH_MEASUREMENT)
++    if (strcmp(argv[1], "selftest") == 0)
++        return ssh_selftest();
++#endif
++
+     uint16_t port = s_port ? s_port : TDSH_SSH_DEFAULT_PORT;
+     if (argc >= 3)
+     {
+diff --git a/ports/esp_idf/components/wolfssh_local/CMakeLists.txt b/ports/esp_idf/components/wolfssh_local/CMakeLists.txt
+index a756f6f..95152f6 100644
+--- a/ports/esp_idf/components/wolfssh_local/CMakeLists.txt
++++ b/ports/esp_idf/components/wolfssh_local/CMakeLists.txt
+@@ -33,6 +33,14 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC
+     WOLFSSL_USER_SETTINGS
+     WOLFSSH_SFTP
+     USE_OSE_API
++    # WHEN YOU NEED A TRACE, PUT DEBUG_WOLFSSH AND DEBUG_WOLFSSL HERE, NOT ON
++    # THE CONSUMER. wolfSSH's own WOLFSSH_LOG calls are #ifdef DEBUG_WOLFSSH
++    # inside this library, so defining it only on tdsh compiles every one of
++    # them to nothing and the trace comes back empty -- that cost entry 55 a
++    # cycle. wolfSSL is built here too, and wc_ecc_sign_hash's diagnostics
++    # live behind DEBUG_WOLFSSL. Both are off in the shipping build because
++    # each log line is an fopen/fwrite/fclose and made a handshake take 28
++    # seconds instead of one.
+ )
+ target_compile_options(${COMPONENT_LIB} PRIVATE
+     -Wno-error
+diff --git a/ports/esp_idf/components/wolfssh_local/include/user_settings.h b/ports/esp_idf/components/wolfssh_local/include/user_settings.h
+index 5dec5d4..314942d 100644
+--- a/ports/esp_idf/components/wolfssh_local/include/user_settings.h
++++ b/ports/esp_idf/components/wolfssh_local/include/user_settings.h
+@@ -28,6 +28,7 @@
+ #endif
+ #define WOLFSSL_ESP32
+ 
++
+ #define ESP_ENABLE_WOLFSSH
+ #define WOLFSSL_WOLFSSH
+ #define WOLFCRYPT_ONLY
+@@ -102,4 +103,25 @@
+ #define NO_WOLFSSL_ESP32_CRYPT_RSA_PRI_MULMOD
+ #define NO_WOLFSSL_ESP32_CRYPT_RSA_PRI_EXPTMOD
+ 
++/*
++ * THIS IS THE ONE THAT MATTERS ON THIS BOARD.
++ *
++ * settings.h, in its WOLFSSL_ESPIDF branch, redefines XMALLOC/XFREE/XREALLOC
++ * to pvPortMalloc/vPortFree/realloc -- straight to the INTERNAL heap -- and it
++ * does that unconditionally, over the top of any allocator installed with
++ * wolfSSL_SetAllocators(). The port's design intends wolfSSL's heap to be its
++ * private PSRAM arena. With the stock override that arena is allocated,
++ * registered, and then never used: every wolfSSH session buffer and every
++ * fp_int temporary competes for internal RAM instead.
++ *
++ * That is exactly how SSH died in entry 55: MEMORY_E (-125) inside
++ * wc_ecc_sign_hash with 9,419 bytes of internal RAM free and a largest
++ * contiguous block of 4,864. Taking XMALLOC_USER puts the allocator choice
++ * back in the port's hands. Under XMALLOC_USER, wolfcrypt/types.h declares
++ * XMALLOC/XREALLOC/XFREE as FUNCTIONS (not macros) that the application must
++ * provide -- see types.h "prototypes for user heap override functions".
++ * tdsh_ssh.c implements all three on the arena.
++ */
++#define XMALLOC_USER
++
+ #endif /* TDSH_WOLFSSL_USER_SETTINGS_H */

@@ -100,3 +100,73 @@ the stack instead.
 **So memory is NOT the blocker**, which is what entries 34-40 assumed. The
 server ran at 12,288 stack with 33 KB internal RAM free and zero allocator
 guard errors.
+
+## WHICH PATCHES SHIP — read this first
+
+```
+0002-board-value-length.patch   SHIPS.  Applies to the pinned submodule.
+0005-ssh-on-with-arena-heap.patch SHIPS. Applies after 0002.
+```
+
+**0001 and 0004 are history, not shipping.** 0001 compiled SSH out of the build
+(entry 40's decision) and 0004 was the instrumented measurement build that
+found the fault. 0005 restores SSH and fixes it, so neither applies any more:
+0005 replaces the file 0001 swaps out, and contains none of 0004's debug flags.
+
+## 0005-ssh-on-with-arena-heap.patch
+
+**SSH is back in the shipping image, on by default, and it works.** This is the
+patch that makes `ssh root@<watch>` a real login instead of a connection that
+closes at key exchange.
+
+**THE BUG WAS NOT WHERE FIVE ENTRIES LOOKED.** wolfSSL's `settings.h`, in its
+`WOLFSSL_ESPIDF` branch, redefines `XMALLOC`/`XFREE`/`XREALLOC` to
+`pvPortMalloc`/`vPortFree`/`realloc` **unconditionally**. Those macros are
+evaluated at the call site, so they overrode every allocator this port installs
+with `wolfSSL_SetAllocators()` at `ssh start`. The 64 KiB PSRAM arena was
+allocated, registered, and never used -- every wolfSSH buffer and every wolfSSL
+bignum temporary came out of internal RAM instead. During a handshake that left
+9,419 bytes free and a 4,864-byte largest block, and `wc_ecc_sign_hash()` under
+`WOLFSSL_SMALL_STACK` returned `MEMORY_E` (-125) because it could not find a
+376-byte block. The symptom was an ECDSA signing failure; the cause was a
+displaced malloc.
+
+**The fix is `XMALLOC_USER`**, which makes `wolfcrypt/types.h` declare
+`XMALLOC`/`XREALLOC`/`XFREE` as functions the application provides. `tdsh_ssh.c`
+implements all three on the arena.
+
+**It looked like the arena was working**, which is why this hid for so long:
+`ssh status` reported the arena as allocated and in PSRAM. The tell was
+`used 0` after a full handshake -- the arena was registered and idle. A
+`ssh selftest` that calls `wc_ecc_sign_hash` directly passes even on the broken
+build, because it runs before the server task exists and gets the default heap;
+the fault only appears when internal RAM is already exhausted by the server.
+
+## What 0005 changes
+
+- `user_settings.h`: `XMALLOC_USER` plus the reasoning; the arena is now
+  wolfSSL's real heap.
+- `tdsh_ssh.c`:
+  - `XMALLOC`/`XREALLOC`/`XFREE` on the arena, created lazily on first
+    allocation (wolfSSH_Init allocates before any server start).
+  - **A recursive mutex around the arena.** `multi_heap` is not thread-safe and
+    two tasks allocate from it by design (server and shell). Taken before the
+    lazy creation so two tasks cannot both register the same heap.
+  - Server stack `18432 -> 13312`, from measurement: 8,700 used at worst over
+    real handshakes, plus the port's 4,096 arbitrary-code headroom because this
+    task runs `tdsh_execute_line()` and therefore `py`.
+  - Internal-RAM floor `64 KiB -> 24 KiB`. The 64 KiB was never measured.
+  - `ssh status` prints live arena and stack figures, so the constants above
+    can be checked rather than trusted.
+- `wolfssh_local/CMakeLists.txt`: a comment recording that `DEBUG_WOLFSSH` and
+  `DEBUG_WOLFSSL` must be defined **on this component**, not on the consumer.
+
+## Measured, entry 56
+
+```
+handshake         8/8, 722-1038 ms
+server stack      13,312 bytes, 4,500 unused at worst   (was 18,432 inherited)
+arena peak        40 KB of 64 KB, zero exhaustions, zero guard errors
+internal RAM      32,435 free while serving
+leak check        arena used 528 after 8 sessions, unchanged
+```

@@ -72,6 +72,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "tdsh_board.h"
+#include "tdsh_espidf.h"
 #include "tdsh.h"
 
 #define RX_BUFFER        8192
@@ -792,6 +793,38 @@ void board_shell_task_ready(void)
 
     if (!reti_start())
         ESP_LOGW(TAG, "rns node did not start");
+
+    /*
+     * SSH/SFTP, ON BY DEFAULT.
+     *
+     * Started here rather than from a boot task of its own so it inherits the
+     * same measured moment Reticulum does: the shell task's stack is already
+     * taken, so what internal RAM is free now is genuinely free.
+     *
+     * IT REFUSES TO LISTEN UNTIL THE FACTORY ROOT PASSWORD IS CHANGED.
+     * tdsh_remote_access_ready() is false while root still has the shipped
+     * password, and ssh_start says so. That is deliberate and must stay: a
+     * device running default credentials must not open a shell to the LAN.
+     * So "on by default" means "starts itself once the operator has set a
+     * password", not "open out of the box".
+     */
+    if (!tdsh_board_bool("ssh.autostart", true))
+    {
+        ESP_LOGI(TAG, "ssh server not started (ssh.autostart is off)");
+    }
+    else if (!tdsh_remote_access_ready())
+    {
+        ESP_LOGW(TAG, "ssh not started: the factory root password is unchanged "
+                      "(set one with `passwd`)");
+    }
+    else if (tdsh_ssh_set_running(true) != 0)
+    {
+        ESP_LOGW(TAG, "ssh server did not start");
+    }
+    else
+    {
+        ESP_LOGI(TAG, "ssh server started");
+    }
 }
 
 int link_read(uint8_t *buf, int cap)
