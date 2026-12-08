@@ -781,25 +781,23 @@ void board_shell_task_ready(void)
     usbhost_mark_shell_ready();
     reti_note_boot_pool("shell task ready");
 
+    /* Reticulum, which also carries LXMF and the remote shell. */
     if (!tdsh_board_bool("rns.autostart", true))
     {
         ESP_LOGI(TAG, "rns node not started (rns.autostart is off)");
-        return;
     }
+    else
+    {
+        ESP_LOGI(TAG, "rns: internal free=%u largest=%u at shell-ready",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
-    ESP_LOGI(TAG, "rns: internal free=%u largest=%u at shell-ready",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-
-    if (!reti_start())
-        ESP_LOGW(TAG, "rns node did not start");
+        if (!reti_start())
+            ESP_LOGW(TAG, "rns node did not start");
+    }
 
     /*
      * SSH/SFTP, ON BY DEFAULT.
-     *
-     * Started here rather than from a boot task of its own so it inherits the
-     * same measured moment Reticulum does: the shell task's stack is already
-     * taken, so what internal RAM is free now is genuinely free.
      *
      * IT REFUSES TO LISTEN UNTIL THE FACTORY ROOT PASSWORD IS CHANGED.
      * tdsh_remote_access_ready() is false while root still has the shipped
@@ -807,6 +805,9 @@ void board_shell_task_ready(void)
      * device running default credentials must not open a shell to the LAN.
      * So "on by default" means "starts itself once the operator has set a
      * password", not "open out of the box".
+     *
+     * Note that this is reached whether or not Reticulum started, so a board
+     * with rns.autostart off still gets its SSH server.
      */
     if (!tdsh_board_bool("ssh.autostart", true))
     {

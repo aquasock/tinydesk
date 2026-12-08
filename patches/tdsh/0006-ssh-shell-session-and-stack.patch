@@ -1,0 +1,221 @@
+--- a/ports/esp_idf/components/tdsh/src/tdsh_ssh.c
++++ b/ports/esp_idf/components/tdsh/src/tdsh_ssh.c
+@@ -38,22 +38,42 @@
+ 
+ #define TDSH_SSH_DEFAULT_PORT 22
+ /*
+- * SSH SERVER STACK -- DERIVED FROM MEASUREMENT, NOT INHERITED.
++ * SSH SERVER STACK -- DERIVED FROM MEASUREMENT, AND CAPPED BY THE HEAP.
+  *
+- * The inherited value was 18,432 with nothing behind it. Entry 56 measured
+- * this task at 12,288 bytes: 8,700 used at the worst point over five real
+- * handshakes, leaving 3,588 free.
++ * Two measurements set the requirement:
+  *
+- * 3,588 IS NOT ENOUGH. This task runs the SSH shell, and the shell runs
+- * tdsh_execute_line() -- so `py`, a game, or anything else an SSH user asks
+- * for executes on THIS stack. The port's rule for a task that runs arbitrary
+- * code is 4,096 bytes free at the worst observed point, so the floor is
+- * 8,700 + 4,096 = 12,796, rounded up to 13,312 (13 KiB).
++ *   handshake only (8 real connections)      8,700 bytes used
++ *   the shell running `py -c "print(6*7)"`  12,652 bytes used
+  *
+- * `ssh status` prints the live figure, so the next person can check rather
+- * than trust this comment.
++ * This task runs tdsh_execute_line(), so it runs whatever an SSH user types
++ * and therefore MicroPython. The port's rule for arbitrary code is 4,096
++ * bytes free at the worst observed point, so the ask is
++ * 12,652 + 4,096 = 16,748, rounded up to 17,408.
++ *
++ * THE BOARD CANNOT ALWAYS GIVE THAT. Its largest contiguous INTERNAL block
++ * is 15,360 bytes -- measured at boot with everything else stopped, and it
++ * does not get bigger by starting SSH before Reticulum. So the server walks
++ * a ladder down from the ask and takes the largest stack xTaskCreate will
++ * actually give it, never below TDSH_SSH_STACK_FLOOR (13,312, the size that
++ * was measured running py with 660 bytes to spare).
++ *
++ * That is a real, documented shortfall rather than a solved problem: when the
++ * ladder lands at the floor, MicroPython over SSH has hundreds of bytes of
++ * headroom instead of 4,096. `ssh status` reports the size actually obtained
++ * and the worst-case unused figure, so the gap is visible rather than
++ * assumed. A start never silently fails for want of the ideal block.
+  */
+-#define TDSH_SSH_SERVER_STACK 13312
++#define TDSH_SSH_STACK_WANT  17408
++#define TDSH_SSH_STACK_FLOOR 13312
++
++static const size_t s_ssh_stack_ladder[] = {
++    TDSH_SSH_STACK_WANT, 16384, 15360, 14336, TDSH_SSH_STACK_FLOOR
++};
++#define TDSH_SSH_STACK_LADDER_N \
++    (sizeof(s_ssh_stack_ladder) / sizeof(s_ssh_stack_ladder[0]))
++
++/* The stack actually obtained, for `ssh status`. */
++static size_t s_server_stack_actual;
+ #define TDSH_SSH_MAX_CLIENTS  1
+ #define TDSH_SSH_SERVER_PRIO  4
+ 
+@@ -186,6 +206,12 @@
+ static int s_client_fd = -1;
+ static uint16_t s_port = TDSH_SSH_DEFAULT_PORT;
+ static volatile bool s_running;
++
++/* Why the last start attempt failed, so `ssh status` can say it. A start can
++ * fail before the server task should exist (a missing heap block is reported
++ * only to a log the operator cannot see), and "stopped" with no reason is the
++ * least useful thing this command could print. */
++static char s_last_start_error[128];
+ static volatile int s_active_clients;
+ static volatile int s_start_result = SSH_START_PENDING;
+ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+@@ -248,7 +274,7 @@
+  * THE 64 KB FLOOR ABOVE WAS INHERITED, NOT MEASURED.
+  *
+  * It is the fifth inherited constant this port has found inflated. What is
+- * actually needed is the server task's own stack (TDSH_SSH_SERVER_STACK,
++ * actually needed is the server task's own stack (TDSH_SSH_STACK_WANT,
+  * 12,288 measured in entry 55) plus room for the shell task that reads this
+  * server's status and for lwIP's socket buffers. Entry 56 measured the whole
+  * server at 33,587 bytes of internal RAM free *while running and serving*, so
+@@ -772,17 +798,50 @@
+              strcmp(s->username, "root") == 0 ? '#' : '$');
+ }
+ 
++/*
++ * THE SSH SHELL'S SESSION IS 19,112 BYTES AND CANNOT LIVE IN INTERNAL RAM.
++ *
++ * tdsh_session_t is dominated by its 64 shell variables (289 bytes each,
++ * 18,496 of the 19,112). This board's largest contiguous internal block is
++ * 15,360 bytes even with every service stopped -- measured, and with
++ * Reticulum, BLE and lwIP up it is smaller still -- so an internal
++ * allocation of this struct cannot ever succeed here. That is why the SSH
++ * shell authenticated and then immediately closed with no output: the
++ * session allocation failed and the failure was reported only to the log.
++ *
++ * The console/telnet shell never hits this because its session is a static
++ * in tdsh_console_espidf.c, so the space is reserved at link time.
++ *
++ * The session is DATA, not a stack, so PSRAM is the right home for it: this
++ * port already keeps its framebuffer, its emulator ROMs and Reticulum's heap
++ * there, and the board has megabytes idle. The server's stack stays in
++ * internal RAM because an SSH user can run commands that write flash.
++ * Boards without PSRAM fall back to internal and simply fail safe if the
++ * block is not there.
++ */
++static tdsh_session_t *ssh_session_alloc(void)
++{
++#if CONFIG_SPIRAM
++    tdsh_session_t *s = (tdsh_session_t *)heap_caps_calloc(
++        1, sizeof(*s), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (s)
++        return s;
++#endif
++    return (tdsh_session_t *)heap_caps_calloc(
++        1, sizeof(*s), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++}
++
+ static int run_ssh_shell(WOLFSSH *ssh)
+ {
+     const char *user = wolfSSH_GetUsername(ssh);
+     if (!user || !tdsh_user_exists(user))
+         return 1;
+ 
+-    tdsh_session_t *session = (tdsh_session_t *)heap_caps_calloc(
+-        1, sizeof(*session), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    tdsh_session_t *session = ssh_session_alloc();
+     if (!session)
+     {
+-        ESP_LOGE(TAG, "cannot allocate SSH shell session in internal RAM");
++        ESP_LOGE(TAG, "cannot allocate the SSH shell session (%u bytes)",
++                 (unsigned)sizeof(tdsh_session_t));
+         return 1;
+     }
+ 
+@@ -1415,8 +1474,10 @@
+     size_t internal_needed = ssh_internal_needed();
+     if (internal_free < internal_needed)
+     {
+-        printf("ssh: insufficient internal RAM (%u bytes free; need at least %u before start).\n",
+-               (unsigned)internal_free, (unsigned)internal_needed);
++        snprintf(s_last_start_error, sizeof(s_last_start_error),
++                 "insufficient internal RAM: %u free, need %u",
++                 (unsigned)internal_free, (unsigned)internal_needed);
++        printf("ssh: %s\n", s_last_start_error);
+         return 1;
+     }
+ 
+@@ -1426,18 +1487,37 @@
+     s_start_result = SSH_START_PENDING;
+     s_running = true;
+ 
+-    if (xTaskCreate(ssh_server_task,
+-                    "tdsh_sshd",
+-                    TDSH_SSH_SERVER_STACK,
+-                    (void *)(uintptr_t)port,
+-                    TDSH_SSH_SERVER_PRIO,
+-                    &s_server_task) != pdPASS)
++    /* Take the largest stack the heap will actually give us; see the ladder
++     * comment above TDSH_SSH_STACK_WANT. */
++    s_server_stack_actual = 0;
++    for (size_t i = 0; i < TDSH_SSH_STACK_LADDER_N; ++i)
++    {
++        if (xTaskCreate(ssh_server_task, "tdsh_sshd", s_ssh_stack_ladder[i],
++                        (void *)(uintptr_t)port, TDSH_SSH_SERVER_PRIO,
++                        &s_server_task) == pdPASS)
++        {
++            s_server_stack_actual = s_ssh_stack_ladder[i];
++            break;
++        }
++        s_server_task = NULL;
++    }
++    if (s_server_stack_actual == 0)
+     {
+         s_running = false;
+-        s_server_task = NULL;
+-        printf("ssh: cannot create SSH server task.\n");
++        snprintf(s_last_start_error, sizeof(s_last_start_error),
++                 "cannot create task at any stack size: internal free %u, largest block %u",
++                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
++                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
++        printf("ssh: %s\n", s_last_start_error);
+         return 1;
+     }
++    if (s_server_stack_actual < TDSH_SSH_STACK_WANT)
++    {
++        ESP_LOGW(TAG, "ssh: stack is %u, not the wanted %u: the largest "
++                      "contiguous internal block is %u",
++                 (unsigned)s_server_stack_actual, (unsigned)TDSH_SSH_STACK_WANT,
++                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
++    }
+ 
+     /* Wait only for server initialization, not for a client. */
+     for (int i = 0; i < 500 && s_start_result == SSH_START_PENDING; ++i)
+@@ -1447,10 +1527,13 @@
+ 
+     if (s_start_result != 0)
+     {
+-        printf("ssh: server initialization failed. Check tdsh-ssh log above.\n");
++        snprintf(s_last_start_error, sizeof(s_last_start_error),
++                 "server initialization failed (result %d)", (int)s_start_result);
++        printf("ssh: %s\n", s_last_start_error);
+         return 1;
+     }
+ 
++    s_last_start_error[0] = '\0';
+     printf("SSH/SFTP server started on port %u.\n", (unsigned)port);
+     printf("wolfSSL/wolfSSH allocations use a private 64 KiB %s heap.\n", ssh_arena_where());
+     printf("Login with a tdsh username/password.\n");
+@@ -1658,9 +1741,11 @@
+         if (s_hostkey_kind)
+             printf("Host key: %s, %s\n", s_hostkey_kind, s_hostkey_fp);
+         printf("Active clients: %d / %d\n", client_count_get(), TDSH_SSH_MAX_CLIENTS);
++        if (!s_running && s_last_start_error[0])
++            printf("Last start error: %s\n", s_last_start_error);
+         if (s_server_task != NULL)
+-            printf("Server stack: %u bytes, %u unused at worst\n",
+-                   (unsigned)TDSH_SSH_SERVER_STACK,
++            printf("Server stack: %u bytes (asked %u), %u unused at worst\n",
++                   (unsigned)s_server_stack_actual, (unsigned)TDSH_SSH_STACK_WANT,
+                    (unsigned)uxTaskGetStackHighWaterMark(s_server_task) * sizeof(StackType_t));
+         printf("wolfSSL heap: %s%s\n", s_ssh_private_heap ? "port arena in " : "not initialized",
+                s_ssh_private_heap ? ssh_arena_where() : "");

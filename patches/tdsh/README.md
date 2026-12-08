@@ -104,8 +104,9 @@ guard errors.
 ## WHICH PATCHES SHIP — read this first
 
 ```
-0002-board-value-length.patch   SHIPS.  Applies to the pinned submodule.
-0005-ssh-on-with-arena-heap.patch SHIPS. Applies after 0002.
+0002-board-value-length.patch      SHIPS. Applies to the pinned submodule.
+0005-ssh-on-with-arena-heap.patch  SHIPS. Applies after 0002.
+0006-ssh-shell-session-and-stack.patch SHIPS. Applies after 0005.
 ```
 
 **0001 and 0004 are history, not shipping.** 0001 compiled SSH out of the build
